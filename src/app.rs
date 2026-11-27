@@ -177,7 +177,7 @@ impl MixerApp {
             log::warn!("couldn't restore the window position: {e}");
         }
 
-        let audio = AudioHandle::start();
+        let audio = AudioHandle::start_with_profile(opts.store.path().parent().map(std::path::Path::to_path_buf));
         audio.send(crate::audio::Command::SetPresetRules(opts.settings.presets.clone()));
         send_audio_preferences(&audio, &opts.settings);
         {

@@ -12,6 +12,7 @@
 - An inaccessible process from another user no longer prevents finding the local copy for exit.
 - Running another copy no longer redirects launch at login when its registered executable still exists.
 - A second launch can bring the existing mixer forward even if its executable was renamed.
+- Lowered audio sessions can recover their previous level after the app or device disappears.
 
 ## 0.7.0 (2026-11-19)
 

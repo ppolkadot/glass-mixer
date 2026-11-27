@@ -83,7 +83,7 @@ impl SessionSet {
                 seen.insert(instance_id);
                 continue;
             }
-            match Session::open(control, instance_id.clone(), tx, &mut self.processes) {
+            match Session::open(control, instance_id.clone(), &self.device_id, tx, &mut self.processes) {
                 Ok(session) => {
                     if self.has_exited(session.pid) {
                         continue;
@@ -127,6 +127,8 @@ impl Drop for SessionSet {
 
 pub(super) struct Session {
     pub(super) instance_id: String,
+    pub(super) device_id: String,
+    pub(super) stable_id: Option<String>,
     control: IAudioSessionControl2,
     pub(super) simple: ISimpleAudioVolume,
     pub(super) channels: Option<IChannelAudioVolume>,
@@ -145,9 +147,11 @@ impl Session {
     fn open(
         control: IAudioSessionControl2,
         instance_id: String,
+        device_id: &str,
         tx: &Sender<Msg>,
         processes: &mut HashMap<u32, ProcessEntry>,
     ) -> WinResult<Self> {
+        let stable_id = unsafe { control.GetSessionIdentifier() }.ok().map(take_pwstr).filter(|id| !id.is_empty());
         let simple: ISimpleAudioVolume = control.cast()?;
         let channels: Option<IChannelAudioVolume> = control.cast().ok();
         let meter: Option<IAudioMeterInformation> = control.cast().ok();
@@ -190,6 +194,8 @@ impl Session {
         unsafe { control.RegisterAudioSessionNotification(&events)? };
         Ok(Self {
             instance_id,
+            device_id: device_id.to_owned(),
+            stable_id,
             control,
             simple,
             channels,

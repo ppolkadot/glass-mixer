@@ -67,6 +67,7 @@ fn iter_sessions(sets: &[SessionSet]) -> impl Iterator<Item = &Session> + Clone 
 
 pub(super) struct Engine {
     tx: Sender<Msg>,
+    journal: std::rc::Rc<std::cell::RefCell<crate::audio::journal::Journal>>,
     enumerator: IMMDeviceEnumerator,
     device_notifier: IMMNotificationClient,
     policy: Option<PolicyConfig>,
@@ -102,7 +103,10 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    fn new(tx: Sender<Msg>) -> WinResult<Self> {
+    fn new(
+        tx: Sender<Msg>,
+        journal: std::rc::Rc<std::cell::RefCell<crate::audio::journal::Journal>>,
+    ) -> WinResult<Self> {
         let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
         let device_notifier = DeviceNotifier::create(tx.clone());
         unsafe { enumerator.RegisterEndpointNotificationCallback(&device_notifier)? };
@@ -123,6 +127,7 @@ impl Engine {
         log::info!("audio engine initialized");
         Ok(Self {
             tx,
+            journal,
             enumerator,
             device_notifier,
             policy,
@@ -500,7 +505,7 @@ impl Engine {
         let (keep, gone): (Vec<SessionSet>, Vec<SessionSet>) = std::mem::take(&mut self.sessions)
             .into_iter()
             .partition(|set| outputs.iter().any(|d| d.id == set.device_id));
-        release_in(&mut self.reductions.ledger, &gone.iter().collect::<Vec<_>>());
+        release_in(&mut self.reductions.ledger, &gone.iter().collect::<Vec<_>>(), &self.journal);
         drop(gone);
         self.sessions = keep;
         for d in &self.outputs {
@@ -881,6 +886,93 @@ mod tests {
     }
 
     #[test]
+    fn reduction_is_journaled_before_writing_and_unchanged_pass_does_not_write() {
+        use std::cell::{Cell, RefCell};
+        let key = AppKey::Exe("music.exe".into());
+        let session = ();
+        let current = Cell::new(Level { volume: 1.0, muted: false });
+        let dir = std::env::temp_dir().join(format!(
+            "glass-mixer-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let journal = RefCell::new(crate::audio::journal::Journal::load(Some(dir.clone())));
+        let mut reductions = Reductions {
+            solo: Some(AppKey::Exe("other.exe".into())),
+            solo_level: Reduction { factor: 0.5, mute: false },
+            focus_rules: Vec::new(),
+            foreground: None,
+            mic: None,
+            mic_active: false,
+            ledger: Ledger::default(),
+        };
+        let run = |r: &mut Reductions| {
+            execute_reductions(
+                r,
+                [(&session, "i", "Music", &key)].into_iter(),
+                |_| Ok(current.get()),
+                |_, volume| {
+                    assert!(journal.borrow().has_key("d", "s"), "journal must precede the volume write");
+                    assert!(!std::fs::read(dir.join("pending-restores.json")).unwrap().is_empty());
+                    current.set(Level { volume, ..current.get() });
+                    Ok(())
+                },
+                |_, muted| {
+                    current.set(Level { muted, ..current.get() });
+                    Ok(())
+                },
+                |_, change| {
+                    if let Some((base, now, target)) = change {
+                        journal.borrow_mut().prepare("d", "s", "i", base, now, target).unwrap();
+                    } else {
+                        journal.borrow_mut().remove_instance("d", "i").unwrap();
+                    }
+                    true
+                },
+            )
+        };
+        run(&mut reductions).unwrap();
+        let writes = journal.borrow().write_count();
+        run(&mut reductions).unwrap();
+        assert_eq!(journal.borrow().write_count(), writes);
+        reductions.solo = None;
+        run(&mut reductions).unwrap();
+        assert!(!journal.borrow().has_key("d", "s"));
+        assert_eq!(current.get().volume, 1.0);
+        let _ = std::fs::remove_file(dir.join("pending-restores.json"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn reduction_is_not_written_when_journaling_fails() {
+        let key = AppKey::Exe("music.exe".into());
+        let mut reductions = Reductions {
+            solo: Some(AppKey::Exe("other.exe".into())),
+            solo_level: Reduction { factor: 0.5, mute: false },
+            focus_rules: Vec::new(),
+            foreground: None,
+            mic: None,
+            mic_active: false,
+            ledger: Ledger::default(),
+        };
+        let mut writes = 0;
+        let retry = execute_reductions(
+            &mut reductions,
+            [(&(), "i", "Music", &key)].into_iter(),
+            |_| Ok(Level { volume: 1.0, muted: false }),
+            |_, _| {
+                writes += 1;
+                Ok(())
+            },
+            |_, _| Ok(()),
+            |_, _| false,
+        )
+        .unwrap();
+        assert!(retry);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
     fn reductions_skip_nonfatal_session_errors_and_abort_on_fatal() {
         use super::super::com::AUDCLNT_E_DEVICE_INVALIDATED;
         use windows::Win32::Foundation::E_ACCESSDENIED;
@@ -924,6 +1016,7 @@ mod tests {
                 }
             },
             |_s, _m| Ok(()),
+            |_, _| true,
         )
         .expect("non-fatal errors must skip and continue");
         assert_eq!(applied, vec![("s3", 0.2)]);
@@ -941,6 +1034,7 @@ mod tests {
             |s| Err(windows::core::Error::from_hresult(s.read_err.unwrap())),
             |_, _| Ok(()),
             |_, _| Ok(()),
+            |_, _| true,
         )
         .unwrap_err();
         assert!(is_fatal(err.code()));
@@ -958,6 +1052,7 @@ mod tests {
             |_| Ok(Level { volume: 1.0, muted: false }),
             |s, _| Err(windows::core::Error::from_hresult(s.write_err.unwrap())),
             |_, _| Ok(()),
+            |_, _| true,
         )
         .unwrap_err();
         assert!(is_fatal(err.code()));
@@ -1003,6 +1098,7 @@ mod tests {
                         Ok(())
                     }
                 },
+                |_, _| true,
             )
         };
         assert!(run_pass(&mut reductions).unwrap());

@@ -7,6 +7,7 @@ use crate::audio::Shared;
 use crate::audio::attenuation::{Ledger, Level, Reduction};
 use crate::audio::callbacks::OWN_EVENT_CONTEXT;
 use crate::audio::com::is_fatal;
+use crate::audio::journal::Recovery;
 use crate::audio::model::AppKey;
 
 /// Solo and ducking state: what should be lowered, and the ledger of
@@ -77,6 +78,79 @@ impl Engine {
     /// Writes the reductions that should apply now and undoes those that ended.
     pub(super) fn apply_reductions(&mut self, shared: &Shared) -> WinResult<()> {
         self.reduction_retry_pending = false;
+        let mut blocked = std::collections::HashSet::new();
+        let mut released_keys = std::collections::HashSet::new();
+        let mut released_sessions = Vec::new();
+        for s in self.all_sessions() {
+            let Some(stable) = &s.stable_id else { continue };
+            if released_keys.contains(&(s.device_id.clone(), stable.clone())) {
+                continue;
+            }
+            if self.reductions.ledger.contains(&s.instance_id) || !self.journal.borrow().has_key(&s.device_id, stable) {
+                continue;
+            }
+            let current = unsafe {
+                s.simple.GetMasterVolume().and_then(|volume| Ok(Level { volume, muted: s.simple.GetMute()?.as_bool() }))
+            };
+            let Ok(current) = current else {
+                blocked.insert(s.instance_id.clone());
+                continue;
+            };
+            let recovery = self.journal.borrow_mut().recovery(&s.device_id, stable, &s.instance_id, current, |id| {
+                self.all_sessions().any(|live| live.instance_id == id)
+            });
+            let (recorded, base) = match recovery {
+                Ok(Recovery::Restore(recorded, base)) => (recorded, base),
+                Ok(Recovery::None) => continue,
+                Ok(Recovery::Changed) => {
+                    released_sessions.push((s.instance_id.clone(), current));
+                    continue;
+                }
+                Ok(Recovery::Conflict) => {
+                    released_keys.insert((s.device_id.clone(), stable.clone()));
+                    for same in self.all_sessions().filter(|candidate| {
+                        candidate.device_id == s.device_id && candidate.stable_id.as_ref() == Some(stable)
+                    }) {
+                        if let Ok(level) = unsafe {
+                            same.simple
+                                .GetMasterVolume()
+                                .and_then(|volume| Ok(Level { volume, muted: same.simple.GetMute()?.as_bool() }))
+                        } {
+                            released_sessions.push((same.instance_id.clone(), level));
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    log::warn!("couldn't inspect pending restore: {e}");
+                    blocked.insert(s.instance_id.clone());
+                    continue;
+                }
+            };
+            if let Err(e) = self.journal.borrow_mut().prepare(&s.device_id, stable, &recorded, base, current, base) {
+                log::warn!("couldn't journal pending restore: {e}");
+                blocked.insert(s.instance_id.clone());
+                continue;
+            }
+            let restored = unsafe {
+                s.simple
+                    .SetMasterVolume(base.volume, &OWN_EVENT_CONTEXT)
+                    .and_then(|()| s.simple.SetMute(base.muted, &OWN_EVENT_CONTEXT))
+            };
+            if restored.is_ok() {
+                if let Err(e) = self.journal.borrow_mut().remove_instance(&s.device_id, &recorded) {
+                    log::warn!("couldn't finish pending restore: {e}");
+                    blocked.insert(s.instance_id.clone());
+                }
+            } else {
+                log::warn!("couldn't restore a previously lowered session");
+                blocked.insert(s.instance_id.clone());
+            }
+        }
+        for (instance, level) in released_sessions {
+            self.reductions.ledger.release(&instance, level);
+        }
+        self.reduction_retry_pending = !blocked.is_empty();
         if let Some(key) = &self.reductions.solo
             && !self.all_sessions().any(|s| &s.key == key)
         {
@@ -87,8 +161,11 @@ impl Engine {
         if !self.reductions.active() {
             return Ok(());
         }
-        let sessions = iter_sessions(&self.sessions).map(|s| (s, s.instance_id.as_str(), s.name.as_str(), &s.key));
-        self.reduction_retry_pending = execute_reductions(
+        let sessions = iter_sessions(&self.sessions)
+            .filter(|s| !blocked.contains(&s.instance_id))
+            .map(|s| (s, s.instance_id.as_str(), s.name.as_str(), &s.key));
+        let journal = self.journal.clone();
+        self.reduction_retry_pending |= execute_reductions(
             &mut self.reductions,
             sessions,
             |s| unsafe {
@@ -96,6 +173,23 @@ impl Engine {
             },
             |s, v| unsafe { s.simple.SetMasterVolume(v, &OWN_EVENT_CONTEXT) },
             |s, m| unsafe { s.simple.SetMute(m, &OWN_EVENT_CONTEXT) },
+            |s, change| {
+                let result = match change {
+                    Some((base, current, target)) => match &s.stable_id {
+                        Some(stable) => {
+                            journal.borrow_mut().prepare(&s.device_id, stable, &s.instance_id, base, current, target)
+                        }
+                        None => Err(std::io::Error::other("session identifier unavailable")),
+                    },
+                    None => journal.borrow_mut().remove_instance(&s.device_id, &s.instance_id),
+                };
+                if let Err(e) = result {
+                    log::warn!("couldn't update reduction journal: {e}");
+                    false
+                } else {
+                    true
+                }
+            },
         )?;
         Ok(())
     }
@@ -104,13 +198,17 @@ impl Engine {
     /// one), before the sessions are released.
     pub(super) fn release_reductions(&mut self) {
         let sets: Vec<&SessionSet> = self.sessions.iter().collect();
-        release_in(&mut self.reductions.ledger, &sets);
+        release_in(&mut self.reductions.ledger, &sets, &self.journal);
         self.reductions.ledger = Ledger::default();
     }
 }
 
 /// Restores the levels reductions changed in `sets` and forgets those sessions.
-pub(super) fn release_in(ledger: &mut Ledger, sets: &[&SessionSet]) {
+pub(super) fn release_in(
+    ledger: &mut Ledger,
+    sets: &[&SessionSet],
+    journal: &std::rc::Rc<std::cell::RefCell<crate::audio::journal::Journal>>,
+) {
     let mut failed = 0;
     for s in sets.iter().flat_map(|set| set.sessions.iter()) {
         if !ledger.contains(&s.instance_id) {
@@ -122,10 +220,19 @@ pub(super) fn release_in(ledger: &mut Ledger, sets: &[&SessionSet]) {
             continue;
         };
         let current = Level { volume, muted: muted.as_bool() };
-        if let Some(base) = ledger.reconcile(&s.instance_id, current, None)
-            && write_reduction(ledger, s, current, base, true).is_err()
+        if let Some(base) = ledger.reconcile(&s.instance_id, current, None) {
+            let prepared = s.stable_id.as_ref().is_some_and(|stable| {
+                journal.borrow_mut().prepare(&s.device_id, stable, &s.instance_id, base, current, base).is_ok()
+            });
+            if !prepared || write_reduction(ledger, s, current, base, true).is_err() {
+                failed += 1;
+                continue;
+            }
+        }
+        if !ledger.contains(&s.instance_id)
+            && let Err(e) = journal.borrow_mut().remove_instance(&s.device_id, &s.instance_id)
         {
-            failed += 1;
+            log::warn!("couldn't finish reduction journal: {e}");
         }
     }
     if failed > 0 {
@@ -140,6 +247,7 @@ pub(super) fn execute_reductions<'a, S: 'a>(
     mut read_level: impl FnMut(&S) -> WinResult<Level>,
     mut set_volume: impl FnMut(&S, f32) -> WinResult<()>,
     mut set_mute: impl FnMut(&S, bool) -> WinResult<()>,
+    mut journal: impl FnMut(&S, Option<(Level, Level, Level)>) -> bool,
 ) -> WinResult<bool> {
     let mut retry_needed = false;
     for (s, instance_id, name, key) in sessions.clone() {
@@ -156,8 +264,17 @@ pub(super) fn execute_reductions<'a, S: 'a>(
                 continue;
             }
         };
-        if let Some(target) = reductions.ledger.reconcile(instance_id, current, wanted)
-            && let Err(e) = write_reduction_with(
+        let target = reductions.ledger.reconcile(instance_id, current, wanted);
+        if reductions.ledger.entry(instance_id).is_none_or(|(_, _, released)| released) && !journal(s, None) {
+            retry_needed = true;
+        }
+        if let Some(target) = target {
+            let base = reductions.ledger.entry(instance_id).expect("planned reduction has a ledger entry").0;
+            if !journal(s, Some((base, current, target))) {
+                retry_needed = true;
+                continue;
+            }
+            if let Err(e) = write_reduction_with(
                 &mut reductions.ledger,
                 instance_id,
                 current,
@@ -165,13 +282,15 @@ pub(super) fn execute_reductions<'a, S: 'a>(
                 wanted.is_none(),
                 |v| set_volume(s, v),
                 |m| set_mute(s, m),
-            )
-        {
-            if is_fatal(e.code()) {
-                return Err(e);
+            ) {
+                if is_fatal(e.code()) {
+                    return Err(e);
+                }
+                log::warn!("couldn't change {name} for a reduction: {e}");
+                retry_needed = true;
+            } else if !reductions.ledger.contains(instance_id) && !journal(s, None) {
+                retry_needed = true;
             }
-            log::warn!("couldn't change {name} for a reduction: {e}");
-            retry_needed = true;
         }
     }
     reductions.ledger.retain(|id| sessions.clone().any(|(_, instance_id, _, _)| instance_id == id));

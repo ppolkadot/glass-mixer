@@ -7,9 +7,10 @@
 //! session is released, and nothing is written to it again until every
 //! reduction on it has ended. A user's change always wins.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Level {
     pub volume: f32,
     pub muted: bool,
@@ -17,7 +18,7 @@ pub struct Level {
 
 impl Level {
     /// Equal within what a read-back of a written float can differ by.
-    fn matches(self, other: Level) -> bool {
+    pub(super) fn matches(self, other: Level) -> bool {
         self.muted == other.muted && (self.volume - other.volume).abs() < 0.002
     }
 }
@@ -63,6 +64,14 @@ impl Ledger {
         self.entries.contains_key(session)
     }
 
+    pub(super) fn entry(&self, session: &str) -> Option<(Level, Level, bool)> {
+        self.entries.get(session).map(|e| (e.base, e.written, e.released))
+    }
+
+    pub(super) fn release(&mut self, session: &str, current: Level) {
+        self.entries.insert(session.to_owned(), Entry { base: current, written: current, released: true });
+    }
+
     /// Brings one session in line with the reduction that should apply to it
     /// now (`None` when none does). Plans a write; call `record_written` after
     /// each successful Windows write. A failed write can then be retried.
@@ -104,9 +113,19 @@ impl Ledger {
         self.entries.remove(session);
     }
 
-    /// Forgets sessions that no longer exist.
-    pub fn retain(&mut self, live: impl Fn(&str) -> bool) {
-        self.entries.retain(|session, _| live(session));
+    /// Returns unrestored entries for sessions that no longer exist.
+    pub fn retain(&mut self, live: impl Fn(&str) -> bool) -> Vec<(String, Level, Level)> {
+        let mut removed = Vec::new();
+        self.entries.retain(|session, entry| {
+            if live(session) {
+                return true;
+            }
+            if !entry.released {
+                removed.push((session.clone(), entry.base, entry.written));
+            }
+            false
+        });
+        removed
     }
 }
 
@@ -141,6 +160,15 @@ mod tests {
         assert_eq!(apply(&mut ledger, "s", lowered, None), Some(level(0.5)), "restored to the level before");
         assert!(ledger.is_empty());
         assert_eq!(apply(&mut ledger, "s", level(0.5), None), None, "nothing to do without a reduction");
+    }
+
+    #[test]
+    fn recovery_user_change_is_not_reduced_again_during_the_same_streak() {
+        let mut ledger = Ledger::default();
+        ledger.release("s", level(0.7));
+        assert_eq!(ledger.reconcile("s", level(0.7), Some(SOLO)), None);
+        assert_eq!(ledger.reconcile("s", level(0.7), None), None);
+        assert!(ledger.is_empty());
     }
 
     #[test]
@@ -194,9 +222,12 @@ mod tests {
         let mut ledger = Ledger::default();
         apply(&mut ledger, "a", level(1.0), Some(SOLO));
         apply(&mut ledger, "b", level(0.5), Some(SOLO));
-        ledger.retain(|s| s == "b");
+        let dropped = ledger.retain(|s| s == "b");
+        assert_eq!(dropped, vec![("a".into(), level(1.0), level(0.2))]);
         assert!(!ledger.contains("a") && ledger.contains("b"));
-        assert_eq!(apply(&mut ledger, "a", level(0.2), None), None, "a session that ended is not restored later");
+        assert_eq!(apply(&mut ledger, "a", level(0.2), None), None, "the live ledger no longer owns the ended session");
+        assert_eq!(ledger.reconcile("b", level(0.7), Some(SOLO)), None);
+        assert!(ledger.retain(|_| false).is_empty(), "a user-released entry must not be restored");
     }
 
     #[test]
