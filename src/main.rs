@@ -216,21 +216,65 @@ fn log_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("GlassMixer")
 }
 
+struct RollingLog {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    size: u64,
+    limit: u64,
+    line_start: bool,
+}
+
+impl RollingLog {
+    fn open(path: PathBuf, limit: u64) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata()?.len();
+        Ok(Self { path, file: Some(file), size, limit, line_start: true })
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        self.file.take();
+        let old = self.path.with_file_name("glass-mixer.old.log");
+        let _ = std::fs::rename(&self.path, old);
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.size = file.metadata()?.len();
+        self.file = Some(file);
+        Ok(())
+    }
+}
+
+impl std::io::Write for RollingLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.line_start && self.size >= self.limit {
+            self.rotate()?;
+        }
+        if self.file.is_none() {
+            self.file = Some(std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?);
+        }
+        let written = std::io::Write::write(self.file.as_mut().expect("log is open"), buf)?;
+        self.size = self.size.saturating_add(written as u64);
+        if written > 0 {
+            self.line_start = buf[written - 1] == b'\n';
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().map_or(Ok(()), std::io::Write::flush)
+    }
+}
+
 fn init_logging() {
     use simplelog::{ConfigBuilder, LevelFilter, WriteLogger};
     let dir = log_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("glass-mixer.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
-        let _ = std::fs::rename(&path, dir.join("glass-mixer.old.log"));
-    }
     let config = ConfigBuilder::new()
         .add_filter_allow_str("glass_mixer")
         .set_time_offset_to_local()
         .unwrap_or_else(|b| b)
         .build();
     let level = if cfg!(debug_assertions) { LevelFilter::Debug } else { LevelFilter::Info };
-    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(file) = RollingLog::open(path.clone(), 1024 * 1024) {
         let _ = WriteLogger::init(level, config, file);
         glass_mixer::diagnostics::set_log_file(path);
     }
@@ -255,6 +299,29 @@ fn show_error(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logging_rotates_after_a_line_crosses_the_limit() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "glass-mixer-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("glass-mixer.log");
+        let mut log = RollingLog::open(path.clone(), 8).unwrap();
+        log.write_all(b"one long ").unwrap();
+        log.write_all(b"line\n").unwrap();
+        log.write_all(b"next\n").unwrap();
+        log.flush().unwrap();
+        assert_eq!(std::fs::read(dir.join("glass-mixer.old.log")).unwrap(), b"one long line\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"next\n");
+        drop(log);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(dir.join("glass-mixer.old.log"));
+        let _ = std::fs::remove_dir(dir);
+    }
 
     #[test]
     fn wgpu_fallback_never_enables_the_opengl_backend_by_default() {
