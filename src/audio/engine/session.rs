@@ -157,8 +157,8 @@ impl Session {
         let meter: Option<IAudioMeterInformation> = control.cast().ok();
         let is_system = unsafe { control.IsSystemSoundsSession() } == S_OK;
         let pid = unsafe { control.GetProcessId() }.unwrap_or(0);
-        let display = resolve_indirect(&take_pwstr(unsafe { control.GetDisplayName()? }));
-        let icon_resource = Some(take_pwstr(unsafe { control.GetIconPath()? })).filter(|s| !s.trim().is_empty());
+        let display = resolve_indirect(&unsafe { control.GetDisplayName() }.ok().map(take_pwstr).unwrap_or_default());
+        let icon_resource = unsafe { control.GetIconPath() }.ok().map(take_pwstr).filter(|s| !s.trim().is_empty());
 
         let (key, name, exe_path, aumid) = if is_system {
             (AppKey::System, "System sounds".to_string(), None, None)
