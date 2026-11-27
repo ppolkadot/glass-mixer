@@ -201,7 +201,7 @@ impl AudioSnapshot {
 pub struct Meters {
     pub output: f32,
     pub input: f32,
-    pub apps: HashMap<AppKey, f32>,
+    pub apps: HashMap<Arc<AppKey>, f32>,
 }
 
 /// Per-session facts gathered by the engine, before grouping into [`AppEntry`] rows.
