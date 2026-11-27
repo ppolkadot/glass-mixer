@@ -14,6 +14,7 @@
 - A second launch can bring the existing mixer forward even if its executable was renamed.
 - Lowered audio sessions can recover their previous level after the app or device disappears.
 - Sessions with unavailable display names or icons no longer disappear from the mixer.
+- Logs rotate while the mixer is running instead of growing without limit until restart.
 
 ## 0.7.0 (2026-11-19)
 
