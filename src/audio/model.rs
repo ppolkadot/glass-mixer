@@ -24,6 +24,14 @@ pub enum AppKey {
     Pid(u32),
 }
 
+impl AppKey {
+    pub(crate) fn log_id(&self) -> u64 {
+        format!("{self:?}")
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
     pub id: String,
