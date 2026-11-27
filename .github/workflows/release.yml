@@ -27,17 +27,13 @@ jobs:
     outputs:
       version: ${{ steps.notes.outputs.version }}
     env:
-      # Optional Authenticode signing. Without the secrets the build is unsigned, and
-      # the release notes say so. Never commit a certificate or its password.
-      SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
-      SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
       GLASS_MIXER_SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: "1.99.1"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # The tag, Cargo.toml, Cargo.lock, the manifest, the installer and the changelog
       # must all name the same version, and the changelog may have no Unreleased section.
@@ -55,12 +51,21 @@ jobs:
       - name: Inno Setup
         shell: pwsh
         run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          choco install innosetup --version 6.7.1 -y
+
+      - name: Check whether signing is configured
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+        run: |
+          "HAS_SIGNING=$([bool]$env:SIGN_PFX_BASE64)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Import the code-signing certificate
-        if: ${{ env.SIGN_PFX_BASE64 != '' }}
+        if: ${{ env.HAS_SIGNING == 'True' }}
         shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
           $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
@@ -107,7 +112,7 @@ jobs:
           retention-days: 30
 
       - name: Remove the certificate from the runner
-        if: ${{ always() && env.SIGN_PFX_BASE64 != '' }}
+        if: ${{ always() && env.HAS_SIGNING == 'True' }}
         shell: pwsh
         run: |
           if ($env:GLASS_MIXER_SIGN_CERT_SHA1) { Remove-Item "Cert:\CurrentUser\My\$env:GLASS_MIXER_SIGN_CERT_SHA1" -Force -ErrorAction SilentlyContinue }
