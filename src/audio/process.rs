@@ -72,10 +72,15 @@ pub fn is_running(pid: u32, created: u64) -> bool {
 }
 
 pub fn query(handle: &ProcessHandle) -> ProcessInfo {
+    let mut info = query_identity(handle);
+    info.description = info.exe_path.as_ref().and_then(|p| file_description(p));
+    info
+}
+
+pub fn query_identity(handle: &ProcessHandle) -> ProcessInfo {
     let exe_path = image_path(handle.0);
     let aumid = app_user_model_id(handle.0);
-    let description = exe_path.as_ref().and_then(|p| file_description(p));
-    ProcessInfo { exe_path, aumid, description }
+    ProcessInfo { exe_path, aumid, description: None }
 }
 
 pub fn created_at(handle: &ProcessHandle) -> Option<u64> {

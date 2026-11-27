@@ -346,7 +346,7 @@ impl Engine {
         if let Some(s) = self.all_sessions().find(|s| s.pid == pid) {
             return s.key.clone();
         }
-        let info = process::open(pid).map(|handle| process::query(&handle)).unwrap_or_default();
+        let info = process::open(pid).map(|handle| process::query_identity(&handle)).unwrap_or_default();
         app_key(&info, pid)
     }
 
