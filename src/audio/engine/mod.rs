@@ -245,12 +245,14 @@ impl Engine {
             }
         }
         if dirty.devices {
-            self.properties.clear();
-            for (flow, devices) in [(Flow::Output, &self.outputs), (Flow::Input, &self.inputs)] {
-                for d in devices {
-                    if let Ok(ep) = self.device(&d.id) {
-                        let props = read_device_properties(&ep.device, flow == Flow::Output);
-                        self.properties.insert(d.id.clone(), props);
+            if self.devices_loaded {
+                self.properties.clear();
+                for (flow, devices) in [(Flow::Output, &self.outputs), (Flow::Input, &self.inputs)] {
+                    for d in devices {
+                        if let Ok(ep) = self.device(&d.id) {
+                            let props = read_device_properties(&ep.device, flow == Flow::Output);
+                            self.properties.insert(d.id.clone(), props);
+                        }
                     }
                 }
             }
