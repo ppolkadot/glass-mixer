@@ -10,7 +10,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, HWND, LPARAM, LRESULT,
+    RECT, WPARAM,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -123,7 +124,7 @@ fn process_image_name(pid: u32) -> Option<String> {
 
 /// Process IDs of other running copies started from exactly `exe` (compared
 /// without regard to case). Discovery works before window creation and after
-/// window destruction. An inaccessible candidate is reported, not silently skipped.
+/// window destruction. Inaccessible and already-exited candidates are skipped.
 pub fn instance_pids(exe: &std::path::Path) -> Result<Vec<u32>, String> {
     let name = exe.file_name().ok_or("the executable has no filename")?.to_string_lossy().to_lowercase();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
@@ -144,12 +145,13 @@ pub fn instance_pids(exe: &std::path::Path) -> Result<Vec<u32>, String> {
             if entry.th32ProcessID != std::process::id()
                 && String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == name
             {
-                match process_image_path(entry.th32ProcessID) {
-                    Ok(image) if same_executable(&image, exe) => found.push(entry.th32ProcessID),
-                    Ok(_) => {}
-                    // The process may have exited since the snapshot was taken.
-                    Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => {}
-                    Err(e) => return Err(format!("couldn't identify candidate process {}: {e}", entry.th32ProcessID)),
+                let candidate = process_image_path(entry.th32ProcessID)
+                    .map(|image| same_executable(&image, exe))
+                    .map_err(|e| e.code());
+                if keep_candidate(candidate)
+                    .map_err(|e| format!("couldn't identify candidate process {}: {e}", entry.th32ProcessID))?
+                {
+                    found.push(entry.th32ProcessID);
                 }
             }
             next = unsafe { Process32NextW(snapshot, &mut entry) };
@@ -159,6 +161,16 @@ pub fn instance_pids(exe: &std::path::Path) -> Result<Vec<u32>, String> {
         let _ = CloseHandle(snapshot);
     }
     result
+}
+
+fn keep_candidate(result: Result<bool, windows::core::HRESULT>) -> Result<bool, String> {
+    match result {
+        Ok(found) => Ok(found),
+        Err(code) if code == ERROR_INVALID_PARAMETER.to_hresult() || code == ERROR_ACCESS_DENIED.to_hresult() => {
+            Ok(false)
+        }
+        Err(code) => Err(format!("{code:?}")),
+    }
 }
 
 /// Opens a folder in File Explorer. `explorer.exe` is started by its full path
@@ -281,6 +293,15 @@ unsafe extern "system" fn appearance_subclass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_filter_skips_exited_and_inaccessible_processes() {
+        assert_eq!(keep_candidate(Ok(true)), Ok(true));
+        assert_eq!(keep_candidate(Ok(false)), Ok(false));
+        assert_eq!(keep_candidate(Err(ERROR_INVALID_PARAMETER.to_hresult())), Ok(false));
+        assert_eq!(keep_candidate(Err(ERROR_ACCESS_DENIED.to_hresult())), Ok(false));
+        assert!(keep_candidate(Err(windows::core::HRESULT(0x80004005u32 as i32))).is_err());
+    }
 
     #[test]
     fn explorer_is_resolved_to_an_absolute_path_in_the_windows_folder() {
