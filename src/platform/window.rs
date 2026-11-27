@@ -117,11 +117,6 @@ pub(super) fn same_executable(image: &str, exe: &std::path::Path) -> bool {
     normalized(image) == normalized(&exe.to_string_lossy())
 }
 
-fn process_image_name(pid: u32) -> Option<String> {
-    let path = process_image_path(pid).ok()?;
-    std::path::Path::new(&path).file_name().map(|f| f.to_string_lossy().to_lowercase())
-}
-
 /// Process IDs of other running copies started from exactly `exe` (compared
 /// without regard to case). Discovery works before window creation and after
 /// window destruction. Inaccessible and already-exited candidates are skipped.
@@ -187,11 +182,13 @@ fn explorer_path() -> Option<std::path::PathBuf> {
     (!windows_dir.is_empty()).then(|| std::path::Path::new(&windows_dir).join("explorer.exe"))
 }
 
-/// Finds the main window of an already running Glass Mixer (same executable
-/// name and window title) and brings it to the foreground.
+fn existing_window_matches(title: &str, pid: u32, own_pid: u32) -> bool {
+    title == WINDOW_TITLE && pid != 0 && pid != own_pid
+}
+
+/// Finds the main window of an already running Glass Mixer and brings it to the foreground.
 pub fn activate_existing_instance() -> bool {
     struct Search {
-        exe: Option<String>,
         own_pid: u32,
         found: Option<HWND>,
     }
@@ -199,20 +196,16 @@ pub fn activate_existing_instance() -> bool {
         let search = unsafe { &mut *(lparam.0 as *mut Search) };
         let mut title = [0u16; 64];
         let n = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-        if String::from_utf16_lossy(&title[..n]) != WINDOW_TITLE {
-            return true.into();
-        }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != search.own_pid && process_image_name(pid) == search.exe {
+        if existing_window_matches(&String::from_utf16_lossy(&title[..n]), pid, search.own_pid) {
             search.found = Some(hwnd);
             return false.into();
         }
         true.into()
     }
 
-    let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_lowercase()));
-    let mut search = Search { exe, own_pid: std::process::id(), found: None };
+    let mut search = Search { own_pid: std::process::id(), found: None };
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize));
     }
@@ -301,6 +294,14 @@ mod tests {
         assert_eq!(keep_candidate(Err(ERROR_INVALID_PARAMETER.to_hresult())), Ok(false));
         assert_eq!(keep_candidate(Err(ERROR_ACCESS_DENIED.to_hresult())), Ok(false));
         assert!(keep_candidate(Err(windows::core::HRESULT(0x80004005u32 as i32))).is_err());
+    }
+
+    #[test]
+    fn activation_uses_title_and_other_process_identity() {
+        assert!(existing_window_matches(WINDOW_TITLE, 12, 13));
+        assert!(!existing_window_matches(WINDOW_TITLE, 13, 13));
+        assert!(!existing_window_matches(WINDOW_TITLE, 0, 13));
+        assert!(!existing_window_matches("Other", 12, 13));
     }
 
     #[test]
