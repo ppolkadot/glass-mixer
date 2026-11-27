@@ -194,12 +194,18 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn publish(&self, snapshot: AudioSnapshot) {
-        {
+        loop {
+            let previous = self.snapshot.lock().clone();
+            let unchanged = *previous == snapshot;
             let mut current = self.snapshot.lock();
-            if **current == snapshot {
+            if !Arc::ptr_eq(&previous, &current) {
+                continue;
+            }
+            if unchanged {
                 return;
             }
             *current = Arc::new(snapshot);
+            break;
         }
         self.notify();
     }
