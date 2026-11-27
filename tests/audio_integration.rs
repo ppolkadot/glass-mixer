@@ -143,6 +143,34 @@ impl Drop for ChildGuard {
     }
 }
 
+struct RouteRestore<'a> {
+    audio: &'a AudioHandle,
+    key: AppKey,
+    armed: bool,
+}
+impl Drop for RouteRestore<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.audio.send(Command::SetAppOutput { key: self.key.clone(), device: None });
+        let start = Instant::now();
+        while start.elapsed() < TIMEOUT {
+            if self
+                .audio
+                .snapshot()
+                .apps
+                .iter()
+                .any(|a| a.key == self.key && a.route == glass_mixer::audio::Route::SystemDefault)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        eprintln!("RESTORE FAILED: the helper's output route did not reset");
+    }
+}
+
 fn wait_for(audio: &AudioHandle, what: &str, pred: impl Fn(&AudioSnapshot) -> bool) -> std::sync::Arc<AudioSnapshot> {
     let start = Instant::now();
     loop {
@@ -158,10 +186,14 @@ fn wait_for(audio: &AudioHandle, what: &str, pred: impl Fn(&AudioSnapshot) -> bo
 }
 
 fn ready() -> TestAudio {
+    ready_with_profile(None)
+}
+
+fn ready_with_profile(profile: Option<std::path::PathBuf>) -> TestAudio {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
     let com = Com;
     let restore = Restore::capture();
-    let audio = TestAudio { audio: AudioHandle::start(), _restore: restore, _com: com };
+    let audio = TestAudio { audio: AudioHandle::start_with_profile(profile), _restore: restore, _com: com };
     wait_for(&audio, "engine ready with an output device", |s| s.status == ServiceStatus::Ok && s.output.is_some());
     audio
 }
@@ -342,6 +374,7 @@ fn an_app_can_be_routed_to_another_output_and_reset() {
     let mut first = helper();
     let app = |s: &AudioSnapshot| s.apps.iter().find(|a| a.key == key).cloned();
     wait_for(&audio, "helper session detected", |s| app(s).is_some());
+    let mut route_restore = RouteRestore { audio: &audio, key: key.clone(), armed: true };
 
     audio.send(Command::SetAppOutput { key: key.clone(), device: Some(other.id.clone()) });
     let moved = Instant::now();
@@ -380,6 +413,7 @@ fn an_app_can_be_routed_to_another_output_and_reset() {
 
     audio.send(Command::SetAppOutput { key: key.clone(), device: None });
     wait_for(&audio, "the app follows the default again", |s| app(s).is_some_and(|a| a.route == Route::SystemDefault));
+    route_restore.armed = false;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(8) {
         if app(&audio.snapshot()).is_some_and(|a| a.streams.iter().all(|st| st.device_id == default_id)) {
@@ -435,6 +469,47 @@ fn a_focus_rule_lowers_an_app_in_the_background_and_restores_it() {
     let _ = child.kill();
     let _ = child.wait();
     audio.shutdown();
+}
+
+/// An app that exits while lowered recovers its original level on restart.
+#[test]
+#[ignore]
+fn ended_lowered_session_recovers_on_restart() {
+    let profile = std::env::temp_dir().join(format!(
+        "glass-mixer-pending-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let audio = ready_with_profile(Some(profile.clone()));
+    let exe = std::env::current_exe().unwrap();
+    let key = AppKey::Exe(exe.to_string_lossy().to_lowercase());
+    let spawn = || {
+        std::process::Command::new(&exe)
+            .args(["--ignored", "--exact", "silent_stream_helper", "--nocapture"])
+            .env(HELPER_ENV, "15")
+            .spawn()
+            .map(ChildGuard)
+            .unwrap()
+    };
+    let mut first = spawn();
+    let level = |s: &AudioSnapshot| s.apps.iter().find(|a| a.key == key).map(|a| a.volume);
+    let original = level(&wait_for(&audio, "first helper", |s| level(s).is_some())).unwrap();
+    let _helper_restore = Checkpoint { audio: &audio, _restore: Restore::capture() };
+    audio.send(Command::SetSoloOptions { factor: 0.5, mute: false });
+    audio.send(Command::ToggleSolo { key: AppKey::System });
+    wait_for(&audio, "helper lowered", |s| level(s).is_some_and(|v| close(v, original * 0.5)));
+    assert!(profile.join("pending-restores.json").is_file());
+    first.kill().unwrap();
+    first.wait().unwrap();
+    wait_for(&audio, "first helper gone", |s| level(s).is_none());
+    audio.send(Command::EndSolo);
+    let mut second = spawn();
+    wait_for(&audio, "restarted helper restored", |s| level(s).is_some_and(|v| close(v, original)));
+    let _ = second.kill();
+    let _ = second.wait();
+    audio.shutdown();
+    let _ = std::fs::remove_file(profile.join("pending-restores.json"));
+    let _ = std::fs::remove_dir(profile);
 }
 
 /// Solo survives a rebuild, while shutdown restores lowered levels.

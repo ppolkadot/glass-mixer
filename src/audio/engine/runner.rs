@@ -66,10 +66,11 @@ impl Dirty {
     }
 }
 
-pub(crate) fn run(rx: Receiver<Msg>, tx: Sender<Msg>, shared: Arc<Shared>) {
+pub(crate) fn run(rx: Receiver<Msg>, tx: Sender<Msg>, shared: Arc<Shared>, profile: Option<std::path::PathBuf>) {
     let _com = ComGuard::multithreaded();
     let _power = PowerWatch::register(tx.clone());
     let mut runner = Runner::new(tx, shared);
+    runner.journal = std::rc::Rc::new(std::cell::RefCell::new(crate::audio::journal::Journal::load(profile)));
 
     loop {
         runner.maintain();
@@ -136,6 +137,7 @@ impl SnapshotRetry {
 
 pub(super) struct Runner {
     pub(super) engine: Option<Engine>,
+    journal: std::rc::Rc<std::cell::RefCell<crate::audio::journal::Journal>>,
     tx: Sender<Msg>,
     pub(super) shared: Arc<Shared>,
     dirty: Dirty,
@@ -165,6 +167,7 @@ impl Runner {
     pub(super) fn new(tx: Sender<Msg>, shared: Arc<Shared>) -> Self {
         Self {
             engine: None,
+            journal: std::rc::Rc::new(std::cell::RefCell::new(crate::audio::journal::Journal::default())),
             tx,
             shared,
             dirty: Dirty::default(),
@@ -386,7 +389,7 @@ impl Runner {
             if !self.retry_at.is_some_and(|t| now >= t) {
                 return;
             }
-            match Engine::new(self.tx.clone()) {
+            match Engine::new(self.tx.clone(), self.journal.clone()) {
                 Ok(mut engine) => {
                     engine.devices_loaded = self.devices_loaded;
                     engine.set_preset_rules(self.preset_rules.clone());

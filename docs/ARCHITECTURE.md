@@ -66,8 +66,19 @@ applies. The engine reconciles in every snapshot pass, after the automatic
 preset rules. If a session's level differs from what was written, the user or
 another app changed it: the session is released and nothing is written to it
 again until all its reductions end. Reductions are undone before session sets
-are released (a removed device, an engine rebuild, exit). If Glass Mixer is
-killed while something is lowered, Windows keeps that level for the app.
+are released (a removed device, an engine rebuild, exit).
+
+`audio/journal.rs` records the base and expected written levels beside settings
+in `pending-restores.json` before a reduction is written. A returning session is
+identified by its device and stable Windows session identifier; instance IDs
+separate concurrent sessions while they are alive. Recovery writes the base
+only if the current level still matches an expected written state. Conflicting
+bases for one stable key are dropped and logged instead of being guessed. The
+journal is bounded to 64 records and uses a synced temporary file and rename;
+at capacity the oldest record is discarded. Identical passes do not rewrite it.
+The initial proposal persisted only sessions after they disappeared, which could
+not recover a crash while those sessions were still active. Write-ahead records
+also cover that case, subject to the bound and a successful journal write.
 
 `platform/foreground.rs` runs only while a focus rule exists: an out-of-context
 `EVENT_SYSTEM_FOREGROUND` hook on its own message thread reads the window's

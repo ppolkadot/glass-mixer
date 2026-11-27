@@ -12,6 +12,7 @@ pub mod automation;
 mod callbacks;
 pub(crate) mod com;
 mod engine;
+mod journal;
 pub mod model;
 mod policy_config;
 mod power;
@@ -264,6 +265,11 @@ impl AudioHandle {
     /// Starts the engine thread. Initialization happens asynchronously; the
     /// first snapshot has [`ServiceStatus::Starting`].
     pub fn start() -> Self {
+        Self::start_with_profile(None)
+    }
+
+    /// Uses the supplied settings directory for recovery records.
+    pub fn start_with_profile(profile: Option<std::path::PathBuf>) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {
@@ -279,7 +285,7 @@ impl AudioHandle {
             std::thread::Builder::new()
                 .name("audio-engine".into())
                 .spawn(move || {
-                    run_guarded(&shared, || engine::run(rx, tx, shared.clone()));
+                    run_guarded(&shared, || engine::run(rx, tx, shared.clone(), profile));
                     let _ = done_tx.send(());
                 })
                 .expect("failed to spawn audio thread")
