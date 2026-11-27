@@ -30,11 +30,11 @@ fn main() {
         }
     }
     println!("outputs:");
-    for d in &snap.outputs {
+    for d in snap.outputs.iter() {
         println!("  {} {}", if d.is_default { "*" } else { " " }, d.name);
     }
     println!("inputs:");
-    for d in &snap.inputs {
+    for d in snap.inputs.iter() {
         println!("  {} {}", if d.is_default { "*" } else { " " }, d.name);
     }
     println!("apps ({}):", snap.apps.len());

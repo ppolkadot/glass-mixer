@@ -29,6 +29,7 @@ use reductions::{Reductions, apps_lowered_in_background, release_in};
 use runner::Dirty;
 use session::{Session, SessionSet, app_key};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, eCapture, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
@@ -82,6 +83,9 @@ pub(super) struct Engine {
     endpoint_errors: HashMap<String, String>,
     devices_loaded: bool,
     properties: HashMap<String, DeviceProperties>,
+    snapshot_outputs: Arc<Vec<DeviceInfo>>,
+    snapshot_inputs: Arc<Vec<DeviceInfo>>,
+    snapshot_properties: Arc<HashMap<String, DeviceProperties>>,
     preset_rules: Vec<VolumePreset>,
     start_tracker: StartTracker,
     last_reclaim: Instant,
@@ -140,6 +144,9 @@ impl Engine {
             endpoint_errors: HashMap::new(),
             devices_loaded: false,
             properties: HashMap::new(),
+            snapshot_outputs: Arc::default(),
+            snapshot_inputs: Arc::default(),
+            snapshot_properties: Arc::default(),
             preset_rules: Vec::new(),
             start_tracker: StartTracker::new(current_filetime()),
             last_reclaim: Instant::now(),
@@ -247,6 +254,15 @@ impl Engine {
                     }
                 }
             }
+            if *self.snapshot_outputs != self.outputs {
+                self.snapshot_outputs = Arc::new(self.outputs.clone());
+            }
+            if *self.snapshot_inputs != self.inputs {
+                self.snapshot_inputs = Arc::new(self.inputs.clone());
+            }
+            if *self.snapshot_properties != self.properties {
+                self.snapshot_properties = Arc::new(self.properties.clone());
+            }
         }
         if dirty.sessions || dirty.devices {
             for set in &mut self.sessions {
@@ -328,11 +344,11 @@ impl Engine {
             status: ServiceStatus::Ok,
             output: self.output.as_ref().map(Endpoint::state).transpose()?,
             input: self.input.as_ref().map(Endpoint::state).transpose()?,
-            outputs: self.outputs.clone(),
-            inputs: self.inputs.clone(),
+            outputs: self.snapshot_outputs.clone(),
+            inputs: self.snapshot_inputs.clone(),
             apps,
             device_states,
-            properties: self.properties.clone(),
+            properties: self.snapshot_properties.clone(),
             can_switch_default: self.policy.is_some(),
             solo: self.reductions.solo.clone(),
             can_route_apps: self.routing.is_some(),
