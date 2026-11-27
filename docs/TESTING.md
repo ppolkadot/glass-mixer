@@ -1041,3 +1041,14 @@ with at least two output devices and one microphone.
 - [ ] Keyboard only: Tab through Mixer, Devices (expanded), Presets and Settings; note any focused control that stays off-screen.
 - [ ] On a machine or VM where OpenGL fails (or over Remote Desktop): the app opens an opaque window, the log has a `renderer: wgpu fallback, Dx12 …` or `Vulkan …` line, Settings explains the solid background, and exit completes.
 - [ ] 125%, 150% and 200% scaling, light theme and high contrast: no clipped controls in any view.
+
+## Manual upgrade from 0.3.0
+
+On a disposable Windows test account or VM, install and run 0.3.0, then upgrade
+with the new installer. Verify Setup never starts the old executable with
+`--exit`, lets Restart Manager handle the running copy, and completes the
+upgrade. Repeat with a 0.4.0-or-newer copy and verify its graceful exit path;
+also exercise an exit failure and verify Setup proceeds to Restart Manager.
+This is not covered by `scripts/installer-smoke.ps1` and has not been run in
+the recovery worktree.
+
