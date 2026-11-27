@@ -2,7 +2,7 @@
 
 use super::error::{ApplyError, Context};
 use super::runner::Dirty;
-use super::session::Session;
+use super::session::{Levels, Session};
 use super::{Engine, WinResult, current_filetime};
 use crate::audio::callbacks::OWN_EVENT_CONTEXT;
 use crate::audio::com::is_fatal;
@@ -116,7 +116,7 @@ impl Engine {
         }
     }
 
-    pub(super) fn apply_start_rules(&mut self, shared: &Shared) -> WinResult<()> {
+    pub(super) fn apply_start_rules(&mut self, shared: &Shared, levels: &Levels) -> WinResult<()> {
         if self.preset_rules.is_empty() {
             return Ok(());
         }
@@ -127,10 +127,7 @@ impl Engine {
             .map(|(set, s)| {
                 let created = set.processes.get(&s.pid).and_then(|p| p.started_at);
                 let untouched = !s.changed.load(Ordering::Relaxed)
-                    && unsafe {
-                        s.simple.GetMasterVolume().ok().is_some_and(|v| (v - 1.0).abs() < 0.0001)
-                            && s.simple.GetMute().ok().is_some_and(|m| !m.as_bool())
-                    };
+                    && levels.get(s).is_ok_and(|level| (level.volume - 1.0).abs() < 0.0001 && !level.muted);
                 StartCandidate { id: s, key: s.key.clone(), pid: s.pid, created, untouched }
             })
             .collect();
@@ -139,11 +136,7 @@ impl Engine {
             &mut self.start_tracker,
             candidates,
             |s, key, volume, muted| {
-                let res = unsafe {
-                    s.simple
-                        .SetMasterVolume(volume, &OWN_EVENT_CONTEXT)
-                        .and_then(|()| s.simple.SetMute(muted, &OWN_EVENT_CONTEXT))
-                };
+                let res = levels.set_volume(s, volume).and_then(|()| levels.set_mute(s, muted));
                 if let Err(err) = &res {
                     log::warn!("automatic preset failed for app {:016x}: {err}", key.log_id());
                 }

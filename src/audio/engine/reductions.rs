@@ -1,7 +1,7 @@
 //! Solo, focus-rule, and microphone-ducking reductions and ledger writes.
 
 use super::error::ApplyError;
-use super::session::{Session, SessionSet};
+use super::session::{Levels, Session, SessionSet};
 use super::{Engine, WinResult, iter_sessions};
 use crate::audio::Shared;
 use crate::audio::attenuation::{Ledger, Level, Reduction};
@@ -76,7 +76,7 @@ impl Engine {
     }
 
     /// Writes the reductions that should apply now and undoes those that ended.
-    pub(super) fn apply_reductions(&mut self, shared: &Shared) -> WinResult<()> {
+    pub(super) fn apply_reductions(&mut self, shared: &Shared, levels: &Levels) -> WinResult<()> {
         self.reduction_retry_pending = false;
         let mut blocked = std::collections::HashSet::new();
         let mut released_keys = std::collections::HashSet::new();
@@ -89,9 +89,7 @@ impl Engine {
             if self.reductions.ledger.contains(&s.instance_id) || !self.journal.borrow().has_key(&s.device_id, stable) {
                 continue;
             }
-            let current = unsafe {
-                s.simple.GetMasterVolume().and_then(|volume| Ok(Level { volume, muted: s.simple.GetMute()?.as_bool() }))
-            };
+            let current = levels.get(s);
             let Ok(current) = current else {
                 blocked.insert(s.instance_id.clone());
                 continue;
@@ -111,11 +109,7 @@ impl Engine {
                     for same in self.all_sessions().filter(|candidate| {
                         candidate.device_id == s.device_id && candidate.stable_id.as_ref() == Some(stable)
                     }) {
-                        if let Ok(level) = unsafe {
-                            same.simple
-                                .GetMasterVolume()
-                                .and_then(|volume| Ok(Level { volume, muted: same.simple.GetMute()?.as_bool() }))
-                        } {
+                        if let Ok(level) = levels.get(same) {
                             released_sessions.push((same.instance_id.clone(), level));
                         }
                     }
@@ -132,11 +126,7 @@ impl Engine {
                 blocked.insert(s.instance_id.clone());
                 continue;
             }
-            let restored = unsafe {
-                s.simple
-                    .SetMasterVolume(base.volume, &OWN_EVENT_CONTEXT)
-                    .and_then(|()| s.simple.SetMute(base.muted, &OWN_EVENT_CONTEXT))
-            };
+            let restored = levels.set_volume(s, base.volume).and_then(|()| levels.set_mute(s, base.muted));
             if restored.is_ok() {
                 if let Err(e) = self.journal.borrow_mut().remove_instance(&s.device_id, &recorded) {
                     log::warn!("couldn't finish pending restore: {e}");
@@ -168,11 +158,9 @@ impl Engine {
         self.reduction_retry_pending |= execute_reductions(
             &mut self.reductions,
             sessions,
-            |s| unsafe {
-                s.simple.GetMasterVolume().and_then(|volume| Ok(Level { volume, muted: s.simple.GetMute()?.as_bool() }))
-            },
-            |s, v| unsafe { s.simple.SetMasterVolume(v, &OWN_EVENT_CONTEXT) },
-            |s, m| unsafe { s.simple.SetMute(m, &OWN_EVENT_CONTEXT) },
+            |s| levels.get(s),
+            |s, v| levels.set_volume(s, v),
+            |s, m| levels.set_mute(s, m),
             |s, change| {
                 let result = match change {
                     Some((base, current, target)) => match &s.stable_id {

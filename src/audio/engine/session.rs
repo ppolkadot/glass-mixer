@@ -2,11 +2,13 @@
 
 use super::WinResult;
 use crate::audio::Msg;
-use crate::audio::callbacks::{SessionCreatedNotifier, SessionEvents};
+use crate::audio::attenuation::Level;
+use crate::audio::callbacks::{OWN_EVENT_CONTEXT, SessionCreatedNotifier, SessionEvents};
 use crate::audio::com::{is_fatal, take_pwstr};
 use crate::audio::model::{AppKey, SessionFacts, balance_from_channels, friendly_exe_name};
 use crate::audio::process::{self, ProcessInfo, ProcessWatch};
 use crossbeam_channel::Sender;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +22,39 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::core::{HSTRING, Interface};
+
+#[derive(Default)]
+pub(super) struct Levels(RefCell<HashMap<*const Session, WinResult<Level>>>);
+
+impl Levels {
+    pub(super) fn get(&self, session: &Session) -> WinResult<Level> {
+        self.0
+            .borrow_mut()
+            .entry(session as *const Session)
+            .or_insert_with(|| unsafe {
+                let volume = session.simple.GetMasterVolume()?;
+                let muted = session.simple.GetMute()?.as_bool();
+                Ok(Level { volume, muted })
+            })
+            .clone()
+    }
+
+    pub(super) fn set_volume(&self, session: &Session, volume: f32) -> WinResult<()> {
+        unsafe { session.simple.SetMasterVolume(volume, &OWN_EVENT_CONTEXT)? };
+        if let Some(Ok(level)) = self.0.borrow_mut().get_mut(&(session as *const Session)) {
+            level.volume = volume;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_mute(&self, session: &Session, muted: bool) -> WinResult<()> {
+        unsafe { session.simple.SetMute(muted, &OWN_EVENT_CONTEXT)? };
+        if let Some(Ok(level)) = self.0.borrow_mut().get_mut(&(session as *const Session)) {
+            level.muted = muted;
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct SessionSet {
     pub(super) device_id: String,
@@ -212,14 +247,13 @@ impl Session {
     }
 
     /// Current values, or `None` if the session has expired.
-    pub(super) fn facts(&self, device_id: &str) -> WinResult<Option<SessionFacts>> {
+    pub(super) fn facts(&self, device_id: &str, levels: &Levels) -> WinResult<Option<SessionFacts>> {
         unsafe {
             let state = self.control.GetState()?;
             if state == AudioSessionStateExpired {
                 return Ok(None);
             }
-            let volume = self.simple.GetMasterVolume()?;
-            let muted = self.simple.GetMute()?.as_bool();
+            let Level { volume, muted } = levels.get(self)?;
             let balance = match &self.channels {
                 Some(ch) if ch.GetChannelCount()? == 2 => {
                     Some(balance_from_channels(ch.GetChannelVolume(0)?, ch.GetChannelVolume(1)?))
