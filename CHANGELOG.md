@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Restored the 0.6.0 fixes unintentionally reverted in 0.7.0.
+- The uninstall prompt now makes clear that removing settings also removes logs.
+
 ## 0.7.0 (2026-11-19)
 
 Package details and checksums are in [the release record](docs/releases/0.7.0.md).
