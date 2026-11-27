@@ -88,14 +88,49 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// If launch at login is enabled but points at an old location (the exe was
-/// moved or updated), re-register the current path.
+fn registered_exe(command: &str) -> Option<&std::path::Path> {
+    let command = command.trim();
+    let path = if let Some(quoted) = command.strip_prefix('"') {
+        let (path, rest) = quoted.split_once('"')?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        path
+    } else {
+        let (path, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
+        if !rest.trim().is_empty() && !rest.trim_start().starts_with('-') {
+            return None;
+        }
+        path
+    };
+    let path = std::path::Path::new(path);
+    if path.is_absolute() { Some(path) } else { None }
+}
+
+/// Repair a registered path only after the registered executable is gone.
 pub fn repair_path_if_enabled() {
     let Some(current) = reg_string(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME) else { return };
-    if command_line().is_some_and(|cmd| cmd != current) {
+    if registered_exe(&current).is_some_and(|path| path.try_exists().is_ok_and(|exists| !exists)) {
         let blocked = state() == LoginState::BlockedByUser;
         if !blocked {
             let _ = set_enabled(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_registered_executable_without_guessing_ambiguous_paths() {
+        assert_eq!(
+            registered_exe(r#""C:\Program Files\Glass Mixer\glass-mixer.exe" --minimized"#),
+            Some(std::path::Path::new(r"C:\Program Files\Glass Mixer\glass-mixer.exe"))
+        );
+        assert_eq!(registered_exe(r"C:\Apps\mixer.exe --minimized"), Some(std::path::Path::new(r"C:\Apps\mixer.exe")));
+        assert_eq!(registered_exe(r"C:\Program Files\mixer.exe --minimized"), None);
+        assert_eq!(registered_exe(r#""C:\Apps\mixer.exe"#), None);
+        assert_eq!(registered_exe(""), None);
     }
 }
