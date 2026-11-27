@@ -15,6 +15,7 @@
 - Lowered audio sessions can recover their previous level after the app or device disappears.
 - Sessions with unavailable display names or icons no longer disappear from the mixer.
 - Logs rotate while the mixer is running instead of growing without limit until restart.
+- Newer or partially unreadable settings are backed up before the mixer saves them.
 
 ## 0.7.0 (2026-11-19)
 

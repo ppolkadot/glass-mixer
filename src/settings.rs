@@ -395,7 +395,7 @@ fn parse_settings(bytes: &[u8]) -> Result<Settings, String> {
 #[derive(Debug)]
 pub enum LoadOutcome {
     Loaded(Settings),
-    /// Settings were migrated from an older version, but the untouched backup file could not be written.
+    /// Settings were loaded with a preservation or migration warning.
     MigratedWithWarning {
         settings: Settings,
         warning: String,
@@ -492,14 +492,18 @@ impl SettingsStore {
     /// An existing valid backup is never overwritten.
     fn back_up_before_migration(&self, version: u32, original: &[u8]) -> io::Result<()> {
         let backup = self.migration_backup_path(version);
-        if let Ok(meta) = fs::metadata(&backup) {
+        self.back_up_to(&backup, version, original)
+    }
+
+    fn back_up_to(&self, backup: &Path, version: u32, original: &[u8]) -> io::Result<()> {
+        if let Ok(meta) = fs::metadata(backup) {
             if !meta.is_file() {
                 return Err(io::Error::other(format!(
                     "backup path {} exists and is not a regular file",
                     backup.display()
                 )));
             }
-            if Self::is_valid_backup_file(&backup, version) {
+            if Self::is_valid_backup_file(backup, version) {
                 return Ok(());
             }
             log::warn!(
@@ -523,15 +527,52 @@ impl SettingsStore {
             io::Write::write_all(&mut file, original)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, &backup)
+            fs::rename(&tmp, backup)
         })();
         if let Err(err) = write_result {
             let _ = fs::remove_file(&tmp);
-            log::warn!("couldn't back up version {version} settings before migration: {err}");
+            log::warn!("couldn't back up version {version} settings: {err}");
             return Err(err);
         }
-        log::info!("settings version {version} backed up to {} before migration", backup.display());
+        log::info!("settings version {version} backed up to {}", backup.display());
         Ok(())
+    }
+
+    fn preservation_backup(&self, bytes: &[u8], settings: &Settings) -> Option<(PathBuf, bool)> {
+        if settings.version > SETTINGS_VERSION {
+            return Some((self.path.with_file_name(format!("settings.v{}.newer.backup.json", settings.version)), true));
+        }
+        if settings.version < SETTINGS_VERSION {
+            return None;
+        }
+        let original: serde_json::Value = serde_json::from_str(&decode_text(bytes).ok()?).ok()?;
+        let mut normalized = settings.clone();
+        normalized.window = normalized.window.and_then(WindowGeometry::sanitized);
+        let retained = serde_json::to_value(normalized).ok()?;
+        crate::transfer::differs(&original, &retained)
+            .then(|| (self.path.with_file_name("settings.lossy.backup.json"), false))
+    }
+
+    fn preserve_original(&self, preferred: &Path, version: u32, original: &[u8]) -> io::Result<PathBuf> {
+        let stem =
+            preferred.file_stem().and_then(|s| s.to_str()).ok_or_else(|| io::Error::other("invalid backup name"))?;
+        for n in 1..=10_000 {
+            let candidate =
+                if n == 1 { preferred.to_owned() } else { preferred.with_file_name(format!("{stem}.{n}.json")) };
+            match fs::read(&candidate) {
+                Ok(bytes)
+                    if parse_settings(&bytes).is_ok_and(|saved| saved.version == version) && bytes != original =>
+                {
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.back_up_to(&candidate, version, original)?;
+            return Ok(candidate);
+        }
+        Err(io::Error::other("too many existing settings backups"))
     }
 
     /// Preserve damaged input before replacing it, without removing the source.
@@ -597,6 +638,21 @@ impl SettingsStore {
                             ),
                         },
                     }
+                } else if let Some((backup, newer)) = self.preservation_backup(&bytes, &s) {
+                    let warning = match self.preserve_original(&backup, s.version, &bytes) {
+                        Ok(saved) if newer => format!(
+                            "These settings were written by a newer Glass Mixer. A copy was kept as {}.",
+                            saved.display()
+                        ),
+                        Ok(saved) => {
+                            format!("Some settings could not be read. A copy was kept as {}.", saved.display())
+                        }
+                        Err(e) => format!(
+                            "The settings backup ({}) could not be created ({e}). The original settings file will not be overwritten until the backup succeeds.",
+                            backup.display()
+                        ),
+                    };
+                    LoadOutcome::MigratedWithWarning { settings: s, warning }
                 } else {
                     LoadOutcome::Loaded(s)
                 }
@@ -644,7 +700,11 @@ impl SettingsStore {
                 Ok(existing_settings) if existing_settings.version < SETTINGS_VERSION => {
                     self.back_up_before_migration(existing_settings.version, existing_bytes)?;
                 }
-                Ok(_) => {}
+                Ok(existing_settings) => {
+                    if let Some((backup, _)) = self.preservation_backup(existing_bytes, &existing_settings) {
+                        self.preserve_original(&backup, existing_settings.version, existing_bytes)?;
+                    }
+                }
                 Err(_) => self.back_up_damaged_file(existing_bytes)?,
             }
         }
@@ -850,10 +910,9 @@ mod tests {
     }
 
     #[test]
-    fn current_and_newer_files_are_not_backed_up() {
-        for (name, text) in
-            [("current", r#"{"version":4,"theme":"dark"}"#), ("newer", r#"{"version":9,"theme":"dark"}"#)]
+    fn current_lossless_files_are_not_backed_up() {
         {
+            let (name, text) = ("current", r#"{"version":4,"theme":"dark"}"#);
             let dir = temp_dir(name);
             let store = SettingsStore::new(&dir);
             fs::write(store.path(), text).unwrap();
@@ -869,6 +928,60 @@ mod tests {
             assert!(backups.is_empty(), "{name}: unexpected backup {backups:?}");
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn newer_and_lossy_files_are_preserved_before_save() {
+        for (name, text, backup_name) in [
+            ("newer", r#"{"version":9,"theme":"future","future_option":{"value":7}}"#, "settings.v9.newer.backup.json"),
+            ("lossy", r#"{"version":4,"theme":"future"}"#, "settings.lossy.backup.json"),
+        ] {
+            let dir = temp_dir(name);
+            let store = SettingsStore::new(&dir);
+            fs::write(store.path(), text).unwrap();
+            let outcome = store.load();
+            assert!(outcome.warning().is_some(), "{name} must show a warning");
+            let backup = dir.join(backup_name);
+            assert_eq!(fs::read(&backup).unwrap(), text.as_bytes());
+            store.save(&outcome.into_settings()).unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), text.as_bytes());
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_failed_lossy_backup_blocks_save_until_it_can_be_created() {
+        let dir = temp_dir("lossy-backup-failure");
+        let store = SettingsStore::new(&dir);
+        let original = r#"{"version":4,"theme":"future"}"#;
+        fs::write(store.path(), original).unwrap();
+        let backup = dir.join("settings.lossy.backup.json");
+        fs::create_dir_all(&backup).unwrap();
+        let outcome = store.load();
+        assert!(outcome.warning().is_some());
+        let settings = outcome.into_settings();
+        assert!(store.save(&settings).is_err());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), original);
+        fs::remove_dir(&backup).unwrap();
+        store.save(&settings).unwrap();
+        assert_eq!(fs::read_to_string(backup).unwrap(), original);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_existing_valid_lossy_backup_is_kept_and_new_bytes_are_also_preserved() {
+        let dir = temp_dir("multiple-lossy-backups");
+        let store = SettingsStore::new(&dir);
+        let first = r#"{"version":4,"theme":"first-future-value"}"#;
+        let second = r#"{"version":4,"theme":"second-future-value"}"#;
+        fs::write(dir.join("settings.lossy.backup.json"), first).unwrap();
+        fs::write(store.path(), second).unwrap();
+        let outcome = store.load();
+        assert!(outcome.warning().is_some());
+        store.save(&outcome.into_settings()).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("settings.lossy.backup.json")).unwrap(), first);
+        assert_eq!(fs::read_to_string(dir.join("settings.lossy.backup.2.json")).unwrap(), second);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

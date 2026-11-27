@@ -153,6 +153,12 @@ fn import_notes(path: &str, wanted: &Value, read: &Value, notes: &mut Vec<String
     }
 }
 
+pub(crate) fn differs(wanted: &Value, read: &Value) -> bool {
+    let mut notes = Vec::new();
+    import_notes("settings", wanted, read, &mut notes);
+    !notes.is_empty()
+}
+
 /// `current` with everything from `imported` except what belongs to this PC.
 pub fn merge_keeping_this_pc(current: &Settings, mut imported: Settings) -> Settings {
     imported.window = current.window;
