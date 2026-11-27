@@ -6,6 +6,7 @@
 
 - Restored the 0.6.0 fixes unintentionally reverted in 0.7.0.
 - The uninstall prompt now makes clear that removing settings also removes logs.
+- Failed settings saves retry with a backoff and are attempted again at shutdown.
 
 ## 0.7.0 (2026-11-19)
 

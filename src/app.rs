@@ -22,7 +22,39 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+const SAVE_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 const PREFS_INTERVAL: Duration = Duration::from_secs(30);
+
+struct SaveSchedule {
+    due: Option<Instant>,
+    retry: Duration,
+    failed: bool,
+}
+
+impl Default for SaveSchedule {
+    fn default() -> Self {
+        Self { due: None, retry: SAVE_RETRY_INITIAL, failed: false }
+    }
+}
+
+impl SaveSchedule {
+    fn mark_dirty(&mut self, now: Instant) {
+        if self.due.is_none() {
+            self.due = Some(now + SAVE_DEBOUNCE);
+        }
+    }
+
+    fn success(&mut self) {
+        *self = Self::default();
+    }
+
+    fn failure(&mut self, now: Instant) -> bool {
+        self.due = Some(now + self.retry);
+        self.retry = (self.retry * 2).min(SAVE_RETRY_MAX);
+        !std::mem::replace(&mut self.failed, true)
+    }
+}
 
 /// Meters repaint the window on every change. A software renderer rasterizes
 /// each frame on the CPU, so at meter rates the controls themselves would lag.
@@ -91,8 +123,7 @@ pub struct MixerApp {
     store: SettingsStore,
     settings: Settings,
     settings_seen: Settings,
-    dirty_since: Option<Instant>,
-    save_error_shown: bool,
+    save_schedule: SaveSchedule,
     prefs: SystemPrefs,
     prefs_checked: Instant,
     support: Support,
@@ -242,8 +273,7 @@ impl MixerApp {
             store: opts.store,
             settings: opts.settings.clone(),
             settings_seen: opts.settings,
-            dirty_since: None,
-            save_error_shown: false,
+            save_schedule: SaveSchedule::default(),
             prefs,
             prefs_checked: Instant::now(),
             support,
@@ -359,20 +389,12 @@ impl MixerApp {
     }
 
     fn mark_dirty(&mut self) {
-        if self.dirty_since.is_none() {
-            self.dirty_since = Some(Instant::now());
-        }
+        self.save_schedule.mark_dirty(Instant::now());
     }
 
     fn save_if_due(&mut self, ctx: &egui::Context, force: bool) {
-        let (wait, error) = flush_save_if_due(
-            &self.store,
-            &self.settings,
-            &mut self.dirty_since,
-            &mut self.save_error_shown,
-            Instant::now(),
-            force,
-        );
+        let (wait, error) =
+            flush_save_if_due(&self.store, &self.settings, &mut self.save_schedule, Instant::now(), force);
         if let Some(delay) = wait
             && !force
         {
@@ -387,27 +409,24 @@ impl MixerApp {
 fn flush_save_if_due(
     store: &SettingsStore,
     settings: &Settings,
-    dirty_since: &mut Option<Instant>,
-    save_error_shown: &mut bool,
+    schedule: &mut SaveSchedule,
     now: Instant,
     force: bool,
 ) -> (Option<Duration>, Option<String>) {
-    let Some(since) = *dirty_since else { return (None, None) };
-    let due = since + SAVE_DEBOUNCE;
+    let Some(due) = schedule.due else { return (None, None) };
     if !force && now < due {
         return (Some(due - now), None);
     }
-    *dirty_since = None;
     match store.save(settings) {
         Ok(()) => {
-            *save_error_shown = false;
+            schedule.success();
             (None, None)
         }
         Err(e) => {
             log::error!("saving settings failed: {e}");
-            *dirty_since = Some(now);
-            let msg = (!std::mem::replace(save_error_shown, true)).then(|| format!("Couldn't save settings: {e}"));
-            (Some(SAVE_DEBOUNCE), msg)
+            let show_error = schedule.failure(now);
+            let msg = show_error.then(|| format!("Couldn't save settings: {e}"));
+            (schedule.due.map(|due| due - now), msg)
         }
     }
 }
@@ -602,7 +621,7 @@ impl MixerApp {
         }
         self.shut_down = true;
         self.exit_listener = None;
-        if self.dirty_since.take().is_some()
+        if self.save_schedule.due.take().is_some()
             && let Err(e) = self.store.save(&self.settings)
         {
             log::error!("saving settings on exit failed: {e}");
@@ -1112,29 +1131,31 @@ mod tests {
         let store = SettingsStore::new(&root);
         let settings = Settings::default();
         let t0 = Instant::now();
-        let mut dirty_since = Some(t0);
-        let mut error_shown = false;
+        let mut schedule = SaveSchedule::default();
+        schedule.mark_dirty(t0);
 
-        let (wait, err) =
-            flush_save_if_due(&store, &settings, &mut dirty_since, &mut error_shown, t0 + SAVE_DEBOUNCE, false);
-        assert!(wait.is_some());
+        let (wait, err) = flush_save_if_due(&store, &settings, &mut schedule, t0 + SAVE_DEBOUNCE, false);
+        assert_eq!(wait, Some(Duration::from_secs(2)));
         assert!(err.is_some(), "first failure surfaces an error toast");
-        assert_eq!(dirty_since, Some(t0 + SAVE_DEBOUNCE), "dirty_since is restored for debounce retry and shutdown");
-        assert!(error_shown);
+        assert_eq!(schedule.due, Some(t0 + SAVE_DEBOUNCE + Duration::from_secs(2)));
+        assert!(schedule.failed);
 
-        // Second consecutive failure retries after debounce but does not re-toast.
-        let t1 = t0 + SAVE_DEBOUNCE * 2;
-        let (_wait, err2) = flush_save_if_due(&store, &settings, &mut dirty_since, &mut error_shown, t1, false);
-        assert!(err2.is_none(), "repeated failure suppresses duplicate toast");
-        assert_eq!(dirty_since, Some(t1));
+        let mut t1 = t0 + SAVE_DEBOUNCE + Duration::from_secs(2);
+        for seconds in [4, 8, 16, 30, 30] {
+            let (wait, err2) = flush_save_if_due(&store, &settings, &mut schedule, t1, false);
+            assert!(err2.is_none(), "repeated failure suppresses duplicate toast");
+            assert_eq!(wait, Some(Duration::from_secs(seconds)));
+            t1 += Duration::from_secs(seconds);
+        }
 
         // Removing the obstacle lets the next retry succeed and clears both flags.
         std::fs::remove_file(&root).unwrap();
-        let (wait, err3) = flush_save_if_due(&store, &settings, &mut dirty_since, &mut error_shown, t1, true);
+        let (wait, err3) = flush_save_if_due(&store, &settings, &mut schedule, t1, true);
         assert!(wait.is_none());
         assert!(err3.is_none());
-        assert!(dirty_since.is_none());
-        assert!(!error_shown);
+        assert!(schedule.due.is_none());
+        assert!(!schedule.failed);
+        assert_eq!(schedule.retry, SAVE_RETRY_INITIAL);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
