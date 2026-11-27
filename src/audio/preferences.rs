@@ -949,7 +949,7 @@ mod tests {
             output: Some(endpoint("out", 0.7)),
             input: Some(endpoint("mic", 0.5)),
             apps: vec![app],
-            outputs: vec![super::super::DeviceInfo { id: "tv".into(), name: "TV".into(), is_default: false }],
+            outputs: vec![super::super::DeviceInfo { id: "tv".into(), name: "TV".into(), is_default: false }].into(),
             ..Default::default()
         };
         let none = VolumePreset::capture_profile("x", &snapshot, CaptureParts::default());

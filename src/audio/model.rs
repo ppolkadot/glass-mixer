@@ -1,7 +1,7 @@
 //! Platform-independent audio state: snapshot types published to the UI and the
 //! pure logic (session grouping, balance math, formatting) that is unit-tested.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Flow {
@@ -162,11 +162,11 @@ pub struct AudioSnapshot {
     pub status: ServiceStatus,
     pub output: Option<EndpointState>,
     pub input: Option<EndpointState>,
-    pub outputs: Vec<DeviceInfo>,
-    pub inputs: Vec<DeviceInfo>,
+    pub outputs: Arc<Vec<DeviceInfo>>,
+    pub inputs: Arc<Vec<DeviceInfo>>,
     pub apps: Vec<AppEntry>,
     pub device_states: Vec<DeviceState>,
-    pub properties: HashMap<String, super::properties::DeviceProperties>,
+    pub properties: Arc<HashMap<String, super::properties::DeviceProperties>>,
     /// Whether the (undocumented) default-device switching interface is available.
     pub can_switch_default: bool,
     /// The app in Solo; every other app is lowered.

@@ -68,7 +68,7 @@ fn private_names(i: &Inputs) -> Vec<(String, &'static str)> {
     for app in &i.snapshot.apps {
         add(&app.name, "<app>");
     }
-    for d in i.snapshot.outputs.iter().chain(&i.snapshot.inputs) {
+    for d in i.snapshot.outputs.iter().chain(i.snapshot.inputs.iter()) {
         add(&d.name, "<device>");
     }
     for endpoint in i.snapshot.output.iter().chain(&i.snapshot.input) {
@@ -570,7 +570,7 @@ mod tests {
         let snapshot = AudioSnapshot {
             status: ServiceStatus::Ok,
             apps: vec![app("SecretGame"), app("Chatty")],
-            outputs: vec![device("a", "My Studio Headset")],
+            outputs: vec![device("a", "My Studio Headset")].into(),
             device_states: vec![DeviceState {
                 flow: crate::audio::Flow::Output,
                 info: device("a", "My Studio Headset"),

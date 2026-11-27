@@ -1317,8 +1317,10 @@ mod tests {
             muted: false,
             activity: Activity::Playing,
         };
-        let mut snap =
-            AudioSnapshot { outputs: vec![device("hp", "Headphones"), device("tv", "TV")], ..Default::default() };
+        let mut snap = AudioSnapshot {
+            outputs: vec![device("hp", "Headphones"), device("tv", "TV")].into(),
+            ..Default::default()
+        };
         let mut app = crate::audio::preferences::PinnedApp {
             key: AppKey::Exe("a.exe".into()),
             name: "A".into(),
@@ -1413,8 +1415,8 @@ mod layout_tests {
             status: ServiceStatus::Ok,
             output: Some(endpoint("out", LONG_DEVICE, 1.0)),
             input: Some(endpoint("in", LONG_MIC, 0.5)),
-            outputs: vec![device("out", LONG_DEVICE)],
-            inputs: vec![device("in", LONG_MIC)],
+            outputs: vec![device("out", LONG_DEVICE)].into(),
+            inputs: vec![device("in", LONG_MIC)].into(),
             apps: vec![
                 app(AppKey::System, "System sounds"),
                 app(AppKey::Exe(r"c:\apps\player.exe".into()), "A Media Player With A Remarkably Long Display Name"),
@@ -1844,11 +1846,13 @@ mod layout_tests {
                 DeviceInfo { id: "out-stereo".into(), name: LONG_DEVICE.into(), is_default: true },
                 DeviceInfo { id: "out-mono".into(), name: "Mono Speaker Dock".into(), is_default: false },
                 DeviceInfo { id: "out-err".into(), name: "Disconnected Optical Output".into(), is_default: false },
-            ];
+            ]
+            .into();
             snap.inputs = vec![
                 DeviceInfo { id: "in-mono".into(), name: LONG_MIC.into(), is_default: true },
                 DeviceInfo { id: "in-stereo".into(), name: "Studio Stereo Line In".into(), is_default: false },
-            ];
+            ]
+            .into();
             snap.device_states = vec![
                 DeviceState {
                     flow: Flow::Output,
@@ -1900,7 +1904,7 @@ mod layout_tests {
                     }),
                 },
             ];
-            snap.properties.insert(
+            std::sync::Arc::make_mut(&mut snap.properties).insert(
                 "out-mono".into(),
                 DeviceProperties {
                     default_format: Err("Exclusive mode active".into()),
