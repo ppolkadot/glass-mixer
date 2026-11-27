@@ -10,6 +10,7 @@
 - Upgrades from older versions no longer start an unsupported exit command, and
   setup falls back to Windows Restart Manager when a graceful exit fails.
 - An inaccessible process from another user no longer prevents finding the local copy for exit.
+- Running another copy no longer redirects launch at login when its registered executable still exists.
 
 ## 0.7.0 (2026-11-19)
 
