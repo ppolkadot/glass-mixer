@@ -27,7 +27,7 @@ use endpoint::{Endpoint, default_device_id, list_devices};
 use error::{ApplyError, Context};
 use reductions::{Reductions, apps_lowered_in_background, release_in};
 use runner::Dirty;
-use session::{Session, SessionSet, app_key};
+use session::{Levels, Session, SessionSet, app_key};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -280,8 +280,9 @@ impl Engine {
     }
 
     fn snapshot(&mut self, shared: &Shared) -> WinResult<AudioSnapshot> {
-        self.apply_start_rules(shared)?;
-        self.apply_reductions(shared)?;
+        let levels = Levels::default();
+        self.apply_start_rules(shared, &levels)?;
+        self.apply_reductions(shared, &levels)?;
         self.session_retry_pending = false;
         let mut facts = Vec::new();
         let mut needs_sync = false;
@@ -300,7 +301,7 @@ impl Engine {
                     needs_sync = true;
                     continue;
                 }
-                match s.facts(&set.device_id) {
+                match s.facts(&set.device_id, &levels) {
                     // Other outputs show what plays there and apps set to use them;
                     // their idle leftovers and System sounds would only add noise.
                     Ok(Some(f))
