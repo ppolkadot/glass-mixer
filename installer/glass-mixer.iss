@@ -72,13 +72,19 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Exe: String;
   ResultCode: Integer;
+  VersionMS, VersionLS: Cardinal;
 begin
   Result := '';
   Exe := ExpandConstant('{app}\glass-mixer.exe');
-  if FileExists(Exe) then
+  if FileExists(Exe) and GetVersionNumbers(Exe, VersionMS, VersionLS) and (VersionMS >= 4) then
   begin
-    if (not Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
-      Result := 'Glass Mixer is still running and could not be closed automatically. Close it from the tray icon and try again.';
+    if Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    begin
+      if ResultCode <> 0 then
+        Log('Graceful exit failed; falling back to Restart Manager.');
+    end
+    else
+      Log('Could not start graceful exit; falling back to Restart Manager.');
   end;
 end;
 
