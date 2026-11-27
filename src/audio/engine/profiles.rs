@@ -145,7 +145,7 @@ impl Engine {
                         .and_then(|()| s.simple.SetMute(muted, &OWN_EVENT_CONTEXT))
                 };
                 if let Err(err) = &res {
-                    log::warn!("automatic preset failed for {key:?}, session {}: {err}", s.instance_id);
+                    log::warn!("automatic preset failed for app {:016x}: {err}", key.log_id());
                 }
                 res
             },
@@ -307,7 +307,7 @@ pub(super) fn execute_start_rules<I>(
                 return Err(err);
             }
         } else {
-            log::info!("automatic preset applied once to a new process for {key:?}");
+            log::info!("automatic preset applied once to a new process for app {:016x}", key.log_id());
         }
     }
     Ok(())

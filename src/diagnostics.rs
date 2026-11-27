@@ -21,7 +21,7 @@ pub const KEEP_REPORTS: usize = 10;
 pub const MAX_NOTICES: usize = 30;
 const LOG_LINES: usize = 80;
 /// Never replaced: they would turn the placeholders themselves into garbage.
-const PLACEHOLDERS: [&str; 4] = ["<app>", "<device>", "<profile>", "%USERPROFILE%"];
+const PLACEHOLDERS: [&str; 5] = ["<app>", "<device>", "<profile>", "<path>", "%USERPROFILE%"];
 
 static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -109,22 +109,60 @@ fn private_names(i: &Inputs) -> Vec<(String, &'static str)> {
     names
 }
 
-/// Replaces every occurrence of `needle`, ignoring ASCII case.
+/// Replaces every occurrence of `needle`, ignoring Unicode case.
 fn replace_ignoring_case(text: &str, needle: &str, with: &str) -> String {
     if needle.is_empty() {
         return text.to_owned();
     }
-    // ASCII lowercasing keeps every byte offset, so positions carry over.
-    let (haystack, needle) = (text.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    let needle = needle.to_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    while let Some(found) = haystack[from..].find(&needle) {
-        let at = from + found;
-        out.push_str(&text[from..at]);
-        out.push_str(with);
-        from = at + needle.len();
+    while from < text.len() {
+        let mut folded = String::new();
+        let mut end = from;
+        for ch in text[from..].chars() {
+            folded.extend(ch.to_lowercase());
+            end += ch.len_utf8();
+            if !needle.starts_with(&folded) || folded == needle {
+                break;
+            }
+        }
+        if folded == needle {
+            out.push_str(with);
+            from = end;
+        } else {
+            let ch = text[from..].chars().next().unwrap();
+            out.push(ch);
+            from += ch.len_utf8();
+        }
     }
-    out.push_str(&text[from..]);
+    out
+}
+
+fn redact_generic(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if let Some(prefix) = ["Exe(\"", "Package(\""].into_iter().find(|prefix| rest.starts_with(prefix))
+            && let Some(end) = rest[prefix.len()..].find("\")")
+        {
+            out.push_str(prefix);
+            out.push_str("<app>\")");
+            at += prefix.len() + end + 2;
+            continue;
+        }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            let end = rest.find(|ch: char| ch == '"' || ch.is_whitespace() || ch == ')').unwrap_or(rest.len());
+            out.push_str("<path>");
+            at += end;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        at += ch.len_utf8();
+    }
     out
 }
 
@@ -139,7 +177,7 @@ fn redact(text: &str, names: &[(String, &'static str)], profile: Option<&str>) -
     for (name, placeholder) in names {
         out = replace_ignoring_case(&out, name, placeholder);
     }
-    out
+    redact_generic(&out)
 }
 
 /// Historical messages can name apps/devices that are no longer in the snapshot.
@@ -444,10 +482,18 @@ mod tests {
         assert_eq!(redact(r"C:\Users\Someone\AppData\x", &names, Some(profile)), r"%USERPROFILE%\AppData\x");
         assert_eq!(
             redact(r#"key=Exe("c:\\users\\someone\\zen\\zen.exe")"#, &names, Some(profile)),
-            r#"key=Exe("%USERPROFILE%\\<app>\\<app>.exe")"#,
+            r#"key=Exe("<app>")"#,
             "the escaped form in the log is hidden as well"
         );
         assert_eq!(redact("nothing here", &names, Some(profile)), "nothing here");
+    }
+
+    #[test]
+    fn redaction_handles_unicode_case_and_unknown_debug_keys() {
+        let names = vec![("Élodie".to_owned(), "<profile>")];
+        assert_eq!(redact("élodie", &names, None), "<profile>");
+        assert_eq!(redact(r#"key=Exe("d:\\games\\title\\x.exe")"#, &names, None), r#"key=Exe("<app>")"#);
+        assert_eq!(redact("nothing private", &names, None), "nothing private");
     }
 
     #[test]

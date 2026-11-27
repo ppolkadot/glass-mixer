@@ -61,7 +61,7 @@ impl Engine {
         let name = self.app_name(key).ok_or_else(|| {
             ApplyError::Message("That app has no audio session right now, so it can't be soloed.".into())
         })?;
-        log::info!("solo started for {key:?}");
+        log::info!("solo started for app {:016x}", key.log_id());
         self.reductions.solo = Some(key.clone());
         Ok(Some(format!("Solo: {name}")))
     }
@@ -70,7 +70,7 @@ impl Engine {
         let Some(key) = self.reductions.solo.take() else {
             return Ok(None);
         };
-        log::info!("solo ended for {key:?}");
+        log::info!("solo ended for app {:016x}", key.log_id());
         let name = self.app_name(&key).unwrap_or_else(|| "the app".into());
         Ok(Some(format!("Solo ended for {name}")))
     }
@@ -154,7 +154,7 @@ impl Engine {
         if let Some(key) = &self.reductions.solo
             && !self.all_sessions().any(|s| &s.key == key)
         {
-            log::info!("solo ended: {key:?} has no audio session left");
+            log::info!("solo ended: app {:016x} has no audio session left", key.log_id());
             self.reductions.solo = None;
             shared.push_announcement("Solo ended: the app closed its audio.");
         }
