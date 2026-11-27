@@ -9,6 +9,7 @@
 - Failed settings saves retry with a backoff and are attempted again at shutdown.
 - Upgrades from older versions no longer start an unsupported exit command, and
   setup falls back to Windows Restart Manager when a graceful exit fails.
+- An inaccessible process from another user no longer prevents finding the local copy for exit.
 
 ## 0.7.0 (2026-11-19)
 
