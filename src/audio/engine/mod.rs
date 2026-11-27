@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn peaks_take_each_apps_loudest_session_and_drop_apps_that_left() {
-        let (a, b, c) = (AppKey::Pid(1), AppKey::Pid(2), AppKey::Pid(3));
+        let (a, b, c) = (Arc::new(AppKey::Pid(1)), Arc::new(AppKey::Pid(2)), Arc::new(AppKey::Pid(3)));
         let mut apps = HashMap::new();
         let first = [(a.clone(), 0.2), (b.clone(), 0.5), (a.clone(), 0.7)];
         let mut reads = 0;
@@ -682,7 +682,7 @@ mod tests {
         assert_eq!(apps, HashMap::from([(a.clone(), 0.0), (c, 0.1)]), "b left; a went silent");
         assert_eq!(apps.capacity(), capacity, "the map is reused, not rebuilt");
 
-        merge_peaks(&mut apps, [].iter() as std::slice::Iter<(AppKey, f32)>, |s| &s.0, |s| s.1);
+        merge_peaks(&mut apps, [].iter() as std::slice::Iter<(Arc<AppKey>, f32)>, |s| &s.0, |s| s.1);
         assert!(apps.is_empty());
     }
 
@@ -739,12 +739,12 @@ mod tests {
         let mut a = Meters::default();
         let b = Meters::default();
         assert!(!meters_differ(&a, &b));
-        a.apps.insert(AppKey::Pid(1), 0.005);
+        a.apps.insert(Arc::new(AppKey::Pid(1)), 0.005);
         assert!(!meters_differ(&a, &b));
-        a.apps.insert(AppKey::Pid(1), 0.2);
+        a.apps.insert(Arc::new(AppKey::Pid(1)), 0.2);
         assert!(meters_differ(&a, &b));
         assert!(meters_differ(&b, &a), "an app only in the second set counts too");
-        a.apps.insert(AppKey::Pid(1), 0.0);
+        a.apps.insert(Arc::new(AppKey::Pid(1)), 0.0);
         assert!(!meters_differ(&a, &b), "a silent app equals a missing one");
         a.output = 0.5;
         assert!(meters_differ(&a, &b));

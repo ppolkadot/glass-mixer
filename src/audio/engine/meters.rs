@@ -22,9 +22,9 @@ pub(super) fn meters_differ(a: &Meters, b: &Meters) -> bool {
 /// once. Existing entries are reused, so a steady set of apps doesn't allocate;
 /// apps without a session are removed.
 pub(super) fn merge_peaks<'a, S: 'a>(
-    apps: &mut HashMap<AppKey, f32>,
+    apps: &mut HashMap<Arc<AppKey>, f32>,
     sessions: impl Iterator<Item = &'a S> + Clone,
-    key_of: impl Fn(&S) -> &AppKey,
+    key_of: impl Fn(&S) -> &Arc<AppKey>,
     mut peak_of: impl FnMut(&S) -> f32,
 ) {
     for v in apps.values_mut() {
@@ -75,7 +75,7 @@ impl Engine {
         let peak = |m: &Option<IAudioMeterInformation>| {
             m.as_ref().and_then(|m| unsafe { m.GetPeakValue() }.ok()).unwrap_or(0.0)
         };
-        merge_peaks(&mut out.apps, self.all_sessions(), |s: &Session| &s.key, |s| peak(&s.meter));
+        merge_peaks(&mut out.apps, self.all_sessions(), |s: &Session| &s.meter_key, |s| peak(&s.meter));
         out.output = self.output.as_ref().map_or(0.0, |e| peak(&e.meter));
         out.input = self.input.as_ref().map_or(0.0, |e| peak(&e.meter));
     }
