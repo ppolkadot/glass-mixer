@@ -13,13 +13,135 @@ use glass_mixer::audio::{AppKey, AudioHandle, AudioSnapshot, Command, Flow, Serv
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient,
+    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::core::Interface;
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const HELPER_ENV: &str = "GLASS_MIXER_SILENT_HELPER";
+
+struct Restore {
+    endpoints: Vec<(IAudioEndpointVolume, f32, bool)>,
+    sessions: Vec<(ISimpleAudioVolume, f32, bool)>,
+}
+
+impl Restore {
+    fn capture() -> Self {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).unwrap();
+            let mut endpoints = Vec::new();
+            let mut sessions = Vec::new();
+            for i in 0..devices.GetCount().unwrap() {
+                let device = devices.Item(i).unwrap();
+                let endpoint: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).unwrap();
+                endpoints.push((
+                    endpoint.clone(),
+                    endpoint.GetMasterVolumeLevelScalar().unwrap(),
+                    endpoint.GetMute().unwrap().as_bool(),
+                ));
+                let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None).unwrap();
+                let list = manager.GetSessionEnumerator().unwrap();
+                for j in 0..list.GetCount().unwrap() {
+                    let volume: ISimpleAudioVolume = list.GetSession(j).unwrap().cast().unwrap();
+                    sessions.push((
+                        volume.clone(),
+                        volume.GetMasterVolume().unwrap(),
+                        volume.GetMute().unwrap().as_bool(),
+                    ));
+                }
+            }
+            Self { endpoints, sessions }
+        }
+    }
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        unsafe {
+            for (volume, level, muted) in &self.sessions {
+                if volume.GetMasterVolume().is_ok_and(|v| (v - level).abs() > 0.00001)
+                    && let Err(e) = volume.SetMasterVolume(*level, std::ptr::null())
+                {
+                    eprintln!("RESTORE FAILED: {e}");
+                }
+                if volume.GetMute().is_ok_and(|v| v.as_bool() != *muted)
+                    && let Err(e) = volume.SetMute(*muted, std::ptr::null())
+                {
+                    eprintln!("RESTORE FAILED: {e}");
+                }
+            }
+            for (endpoint, level, muted) in &self.endpoints {
+                if endpoint.GetMasterVolumeLevelScalar().is_ok_and(|v| (v - level).abs() > 0.00001)
+                    && let Err(e) = endpoint.SetMasterVolumeLevelScalar(*level, std::ptr::null())
+                {
+                    eprintln!("RESTORE FAILED: {e}");
+                }
+                if endpoint.GetMute().is_ok_and(|v| v.as_bool() != *muted)
+                    && let Err(e) = endpoint.SetMute(*muted, std::ptr::null())
+                {
+                    eprintln!("RESTORE FAILED: {e}");
+                }
+            }
+        }
+    }
+}
+
+struct Com;
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+struct TestAudio {
+    audio: AudioHandle,
+    _restore: Restore,
+    _com: Com,
+}
+impl std::ops::Deref for TestAudio {
+    type Target = AudioHandle;
+    fn deref(&self) -> &AudioHandle {
+        &self.audio
+    }
+}
+impl Drop for TestAudio {
+    fn drop(&mut self) {
+        self.audio.shutdown();
+    }
+}
+
+struct Checkpoint<'a> {
+    audio: &'a AudioHandle,
+    _restore: Restore,
+}
+
+impl Drop for Checkpoint<'_> {
+    fn drop(&mut self) {
+        self.audio.shutdown();
+    }
+}
+
+struct ChildGuard(std::process::Child);
+impl std::ops::Deref for ChildGuard {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn wait_for(audio: &AudioHandle, what: &str, pred: impl Fn(&AudioSnapshot) -> bool) -> std::sync::Arc<AudioSnapshot> {
     let start = Instant::now();
@@ -35,8 +157,11 @@ fn wait_for(audio: &AudioHandle, what: &str, pred: impl Fn(&AudioSnapshot) -> bo
     }
 }
 
-fn ready() -> AudioHandle {
-    let audio = AudioHandle::start();
+fn ready() -> TestAudio {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+    let com = Com;
+    let restore = Restore::capture();
+    let audio = TestAudio { audio: AudioHandle::start(), _restore: restore, _com: com };
     wait_for(&audio, "engine ready with an output device", |s| s.status == ServiceStatus::Ok && s.output.is_some());
     audio
 }
@@ -69,7 +194,6 @@ fn master_volume_set_and_restore() {
 fn external_master_volume_change_is_reflected() {
     let audio = ready();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
         let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).unwrap();
@@ -156,9 +280,11 @@ fn solo_lowers_other_apps_restores_them_and_keeps_user_changes() {
         .args(["--ignored", "--exact", "silent_stream_helper", "--nocapture"])
         .env(HELPER_ENV, "12")
         .spawn()
+        .map(ChildGuard)
         .unwrap();
     let level = |s: &AudioSnapshot| s.apps.iter().find(|a| a.key == key).map(|a| a.volume);
     let original = level(&wait_for(&audio, "helper session detected", |s| level(s).is_some())).unwrap();
+    let _helper_restore = Checkpoint { audio: &audio, _restore: Restore::capture() };
     audio.send(Command::SetSoloOptions { factor: 0.5, mute: false });
 
     // System sounds is soloed, so the helper (another app) is lowered to half.
@@ -210,6 +336,7 @@ fn an_app_can_be_routed_to_another_output_and_reset() {
             .args(["--ignored", "--exact", "silent_stream_helper", "--nocapture"])
             .env(HELPER_ENV, "15")
             .spawn()
+            .map(ChildGuard)
             .unwrap()
     };
     let mut first = helper();
@@ -282,14 +409,17 @@ fn a_focus_rule_lowers_an_app_in_the_background_and_restores_it() {
         .args(["--ignored", "--exact", "silent_stream_helper", "--nocapture"])
         .env(HELPER_ENV, "10")
         .spawn()
+        .map(ChildGuard)
         .unwrap();
     let level = |s: &AudioSnapshot| s.apps.iter().find(|a| a.key == key).map(|a| a.volume);
     let original = level(&wait_for(&audio, "helper session detected", |s| level(s).is_some())).unwrap();
+    let _helper_restore = Checkpoint { audio: &audio, _restore: Restore::capture() };
     audio.send(Command::SetFocusRules(vec![(key.clone(), Reduction { factor: 0.5, mute: false })]));
     // Another app in front: a short-lived command prompt (the test process runs the same binary as the helper).
     let mut other = std::process::Command::new(std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into()))
         .args(["/c", "ping -n 8 127.0.0.1 >nul"])
         .spawn()
+        .map(ChildGuard)
         .unwrap();
     audio.send(Command::ForegroundChanged { pid: other.id() });
     wait_for(&audio, "helper lowered in the background", |s| {
@@ -307,9 +437,7 @@ fn a_focus_rule_lowers_an_app_in_the_background_and_restores_it() {
     audio.shutdown();
 }
 
-/// Lowered levels must never outlive the engine: they come back when it shuts
-/// down (exit) and when it rebuilds (a device was invalidated, or the PC woke up),
-/// where Solo ends because the new engine starts without it.
+/// Solo survives a rebuild, while shutdown restores lowered levels.
 #[test]
 #[ignore]
 fn lowered_levels_come_back_when_the_engine_shuts_down_or_rebuilds() {
@@ -319,24 +447,25 @@ fn lowered_levels_come_back_when_the_engine_shuts_down_or_rebuilds() {
         .args(["--ignored", "--exact", "silent_stream_helper", "--nocapture"])
         .env(HELPER_ENV, "14")
         .spawn()
+        .map(ChildGuard)
         .unwrap();
     let level = |s: &AudioSnapshot| s.apps.iter().find(|a| a.key == key).map(|a| a.volume);
     let audio = ready();
     let original = level(&wait_for(&audio, "helper session detected", |s| level(s).is_some())).unwrap();
+    let _helper_restore = Checkpoint { audio: &audio, _restore: Restore::capture() };
     audio.send(Command::SetSoloOptions { factor: 0.5, mute: false });
 
     // Rebuild while lowered.
     audio.send(Command::ToggleSolo { key: AppKey::System });
     wait_for(&audio, "helper lowered", |s| level(s).is_some_and(|v| close(v, original * 0.5)));
     audio.send(Command::Refresh);
-    wait_for(&audio, "rebuilt: solo over, helper restored", |s| {
-        s.status == ServiceStatus::Ok && s.solo.is_none() && level(s).is_some_and(|v| close(v, original))
+    wait_for(&audio, "rebuilt: solo retained and helper lowered", |s| {
+        s.status == ServiceStatus::Ok
+            && s.solo == Some(AppKey::System)
+            && level(s).is_some_and(|v| close(v, original * 0.5))
     });
 
     // Shut down while lowered; a fresh engine reads the real level from Windows.
-    audio.send(Command::SetSoloOptions { factor: 0.5, mute: false });
-    audio.send(Command::ToggleSolo { key: AppKey::System });
-    wait_for(&audio, "helper lowered again", |s| level(s).is_some_and(|v| close(v, original * 0.5)));
     audio.shutdown();
     let after = ready();
     let seen = level(&wait_for(&after, "helper visible to a new engine", |s| level(s).is_some())).unwrap();
@@ -377,6 +506,7 @@ fn new_sessions_appear_and_exited_ones_disappear() {
         .args(["--ignored", "--exact", "silent_stream_helper", "--nocapture"])
         .env(HELPER_ENV, "3")
         .spawn()
+        .map(ChildGuard)
         .unwrap();
     let start = Instant::now();
     wait_for(&audio, "helper session detected", |s| s.apps.iter().any(|a| a.key == key));

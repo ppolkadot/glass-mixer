@@ -1,10 +1,11 @@
 //! Settings page: appearance, behaviour, audio and about.
 
+use super::hotkey_editor::HotkeyEditor;
 use super::widgets::{self, Symbol, card, icon_button, segmented, semibold, toggle_row};
 use super::{GlassStatus, Look, theme};
 use crate::audio::{AudioHandle, Command};
 use crate::platform::backdrop::Support;
-use crate::platform::hotkeys::{HotkeyEditor, HotkeyService};
+use crate::platform::hotkeys::HotkeyService;
 use crate::platform::icons::IconService;
 use crate::platform::startup::{self, LoginState};
 use crate::settings::{Accent, Backdrop, DEFAULT_HEIGHT, DEFAULT_WIDTH, Density, Settings, ThemeMode, Typeface};
@@ -81,7 +82,14 @@ pub fn show(ui: &mut Ui, cx: &mut SettingsCtx) -> Outcome {
                     &cx.settings.presets,
                     &cx.settings.hotkeys,
                 );
-                cx.hotkey_editor.show(ui, &mut cx.settings.hotkeys, &mut cx.settings.hotkey_step, service, &slots);
+                cx.hotkey_editor.show(
+                    ui,
+                    cx.look,
+                    &mut cx.settings.hotkeys,
+                    &mut cx.settings.hotkey_step,
+                    service,
+                    &slots,
+                );
             } else {
                 ui.label("Global shortcuts are unavailable in this session.");
             }

@@ -172,6 +172,17 @@ pub fn ease(t: f32) -> f32 {
     egui::emath::easing::cubic_out(t)
 }
 
+pub mod motion {
+    pub const VIEW: f32 = 0.16;
+    pub fn ease(t: f32) -> f32 {
+        super::ease(t)
+    }
+}
+
+pub fn duration(ui: &egui::Ui, seconds: f32) -> f32 {
+    ui.style().animation_time * (seconds / 0.16)
+}
+
 pub fn apply(ctx: &egui::Context, p: &Palette, m: &Metrics, animations: bool) {
     let mut style = egui::Style {
         text_styles: [
@@ -238,4 +249,39 @@ pub fn apply(ctx: &egui::Context, p: &Palette, m: &Metrics, animations: bool) {
     // native title bar is themed through DWM in `platform::backdrop`.
     ctx.options_mut(|o| o.sync_window_theme = false);
     ctx.all_styles_mut(|s| *s = style.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let channel = |v: u8| {
+                let s = f32::from(v) / 255.0;
+                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn opaque_text_contrast_meets_wcag() {
+        for dark in [false, true] {
+            for accent in Accent::ALL {
+                let p = palette(dark, false, accent, false);
+                assert!(contrast(p.text, p.base) >= 4.5);
+                assert!(contrast(p.text_muted, p.surface) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn duration_returns_zero_when_animations_are_disabled() {
+        let h = crate::ui::test_support::Harness::new(Density::Comfortable);
+        apply(&h.ctx, &h.look.p, &h.look.m, false);
+        h.run(360.0, 120.0, |ui| assert_eq!(duration(ui, motion::VIEW), 0.0));
+    }
 }
