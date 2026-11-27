@@ -280,6 +280,19 @@ impl Default for Settings {
     }
 }
 
+impl Settings {
+    pub(crate) fn limit_extra(&mut self) -> bool {
+        const MAX_EXTRA_BYTES: usize = 64 * 1024;
+        if serde_json::to_vec(&self.extra).is_ok_and(|bytes| bytes.len() > MAX_EXTRA_BYTES) {
+            log::warn!("discarded unknown settings larger than 64 KiB");
+            self.extra.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Deserializes a field, falling back to its default when the stored value is
 /// invalid, so one bad value doesn't discard every other preference.
 fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -389,7 +402,9 @@ pub(crate) fn decode_text(bytes: &[u8]) -> Result<String, String> {
 }
 
 fn parse_settings(bytes: &[u8]) -> Result<Settings, String> {
-    serde_json::from_str::<Settings>(&decode_text(bytes)?).map_err(|e| e.to_string())
+    let mut settings: Settings = serde_json::from_str(&decode_text(bytes)?).map_err(|e| e.to_string())?;
+    settings.limit_extra();
+    Ok(settings)
 }
 
 #[derive(Debug)]

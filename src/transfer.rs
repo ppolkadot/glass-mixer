@@ -91,8 +91,12 @@ pub fn import(bytes: &[u8]) -> Result<Import, String> {
     }
     let mut settings: Settings =
         serde_json::from_value(settings_value.clone()).map_err(|e| format!("The settings can't be read: {e}."))?;
+    let dropped_extra = settings.limit_extra();
     let kept = serde_json::to_value(&settings).expect("settings are serializable");
     let mut notes = Vec::new();
+    if dropped_extra {
+        notes.push("Unknown settings larger than 64 KiB were not imported.".to_owned());
+    }
     for (field, wanted) in input {
         if field == "version" || MACHINE_FIELDS.contains(&field.as_str()) {
             continue;
