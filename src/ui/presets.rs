@@ -14,7 +14,14 @@ pub struct PresetEditor {
     name: String,
     parts: CaptureParts,
     /// The profile being renamed and the new name typed so far.
-    renaming: Option<(usize, String)>,
+    renaming: Option<(String, String)>,
+}
+
+#[cfg(test)]
+impl PresetEditor {
+    pub fn start_rename_for_test(&mut self, name: &str) {
+        self.renaming = Some((name.to_owned(), format!("{name} 2")));
+    }
 }
 
 impl Default for PresetEditor {
@@ -118,9 +125,21 @@ fn contents(
         });
         ui.horizontal_wrapped(|ui| {
             let parts = &mut editor.parts;
+            if !parts.apps {
+                parts.app_devices = false;
+            }
+            crate::ui::widgets::scroll_on_focus(ui.checkbox(&mut parts.apps, "App volumes and mutes"));
+            ui.add_enabled_ui(parts.apps, |ui| {
+                crate::ui::widgets::scroll_on_focus(ui.checkbox(&mut parts.app_devices, "App devices"))
+                    .on_disabled_hover_text("App devices are saved with app volumes and mutes.");
+            });
+            if !parts.apps {
+                parts.app_devices = false;
+            }
+            if !parts.apps {
+                ui.label("App devices are saved with app volumes and mutes. Turn those on to include them.");
+            }
             for (on, text) in [
-                (&mut parts.apps, "App volumes and mutes"),
-                (&mut parts.app_devices, "App devices"),
                 (&mut parts.master, "Master volume"),
                 (&mut parts.output_device, "Default output"),
                 (&mut parts.input_device, "Default input"),
@@ -156,6 +175,9 @@ fn contents(
     crate::ui::widgets::card_highlight(ui, look, create_card.response.rect);
     ui.add_space(look.m.gap);
 
+    if editor.renaming.as_ref().is_some_and(|(target, _)| !settings.presets.iter().any(|p| &p.name == target)) {
+        editor.renaming = None;
+    }
     if settings.presets.is_empty() {
         ui.label(egui::RichText::new("No saved profiles.").small().color(look.p.text_muted));
         return;
@@ -171,7 +193,9 @@ fn contents(
     let Some(action) = action else { return };
     match action {
         Action::Apply(i) => audio.send(Command::ApplyPreset(settings.presets[i].clone())),
-        Action::StartRename(i) => editor.renaming = Some((i, settings.presets[i].name.clone())),
+        Action::StartRename(i) => {
+            editor.renaming = Some((settings.presets[i].name.clone(), settings.presets[i].name.clone()))
+        }
         Action::Rename(i, new) => {
             let new: String = new.trim().chars().take(80).collect();
             let old = settings.presets[i].name.clone();
@@ -234,7 +258,7 @@ fn profile_card(
         ui.set_width(ui.available_width());
         let mut cancel = false;
         match &mut editor.renaming {
-            Some((i, draft)) if *i == index => {
+            Some((original, draft)) if original == name => {
                 ui.horizontal_wrapped(|ui| {
                     let field = crate::ui::widgets::scroll_on_focus(ui.text_edit_singleline(draft));
                     crate::ui::widgets::set_name(ui, &field, &format!("New name for {name}"));
@@ -327,7 +351,7 @@ fn profile_card(
                             entry.name,
                             crate::audio::to_percent(entry.volume),
                             if entry.muted { ", muted" } else { "" },
-                            entry.output.as_ref().map_or(String::new(), |d| format!(", on {}", d.name))
+                            entry.output.as_ref().map_or(String::new(), |d| format!(", on {}", d.name()))
                         );
                         row(ui, level, Action::RemoveEntry(index, e));
                     }
@@ -425,6 +449,57 @@ mod tests {
         assert_eq!(settings.hotkeys, vec![shortcut("Games")]);
     }
 
+    /// The names of the profiles whose rename field is on screen.
+    fn rename_fields(settings: &mut Settings, editor: &mut PresetEditor) -> Vec<String> {
+        let harness = Harness::new(Density::Comfortable);
+        let (audio, mut errors, snapshot) = (AudioHandle::detached(), Vec::new(), AudioSnapshot::default());
+        let frame =
+            harness.run(500.0, 900.0, |ui| show(ui, &harness.look, editor, settings, &snapshot, &audio, &mut errors));
+        frame.widgets.iter().filter_map(|w| w.name.strip_prefix("New name for ")).map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_rename_follows_its_profile_when_another_is_inserted_before_it() {
+        let mut settings =
+            Settings { presets: vec![preset("A", vec![], false), preset("B", vec![], false)], ..Default::default() };
+        let mut editor = PresetEditor { renaming: Some(("B".into(), "B2".into())), ..Default::default() };
+        assert_eq!(rename_fields(&mut settings, &mut editor), ["B"]);
+
+        // Duplicating A inserts "A copy" ahead of B, moving B to index 2.
+        let copy = preset("A copy", vec![], false);
+        settings.presets.insert(1, copy);
+        assert_eq!(settings.presets[2].name, "B");
+        assert_eq!(rename_fields(&mut settings, &mut editor), ["B"], "still B, not the new copy");
+        assert_eq!(editor.renaming.as_ref().map(|(_, draft)| draft.as_str()), Some("B2"));
+
+        // If the profile is replaced (an import), the stale draft is dropped.
+        settings.presets = vec![preset("C", vec![], false)];
+        assert!(rename_fields(&mut settings, &mut editor).is_empty());
+        assert!(editor.renaming.is_none());
+    }
+
+    #[test]
+    fn app_devices_need_app_volumes_and_say_so() {
+        let harness = Harness::new(Density::Comfortable);
+        let mut settings = Settings::default();
+        let snapshot = AudioSnapshot::default();
+        let mut editor = PresetEditor {
+            parts: CaptureParts { apps: false, app_devices: true, ..CaptureParts::default() },
+            ..Default::default()
+        };
+        let audio = AudioHandle::detached();
+        let mut errors = Vec::new();
+        let frame = harness.run(500.0, 900.0, |ui| {
+            show(ui, &harness.look, &mut editor, &mut settings, &snapshot, &audio, &mut errors)
+        });
+        assert!(!editor.parts.app_devices, "a device-only selection is cleared");
+        let devices = frame.widgets.iter().find(|w| w.name == "App devices").expect("the App devices option");
+        assert!(devices.disabled);
+        assert!(
+            frame.widgets.iter().any(|w| w.name.contains("saved with app volumes and mutes")),
+            "the dependency must be explained"
+        );
+    }
     #[test]
     fn preset_names_are_unique_ignoring_case() {
         let presets = [preset("Gaming", vec![], false)];

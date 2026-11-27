@@ -15,13 +15,13 @@ pub const ICONS: &str = "icons";
 
 /// Embedded unmodified; its license (`assets/fonts/LICENSE.txt`) ships with every package.
 static POLARIS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SaltedFluttersPolaris-Regular.otf");
-static POLARIS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SaltedFluttersPolaris-Semibold.otf");
+pub(super) static POLARIS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SaltedFluttersPolaris-Semibold.otf");
 static GOOGLE_SANS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/GoogleSans-Regular.ttf");
 static GOOGLE_SANS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSans-SemiBold.ttf");
 
 /// Fallback UI fonts and Windows icon font; icons may be missing on minimal installs.
 #[derive(Default)]
-struct SystemFonts {
+pub(crate) struct SystemFonts {
     regular: Option<Vec<u8>>,
     semibold: Option<Vec<u8>>,
     icons: Option<Vec<u8>>,
@@ -52,7 +52,7 @@ pub fn install(ctx: &egui::Context, face: Typeface) -> bool {
 
 /// The font families for `face`. Each chain ends with egui's built-in fonts, so
 /// text stays readable even if every preferred font is missing.
-fn definitions(face: Typeface, system: SystemFonts) -> (FontDefinitions, bool) {
+pub(crate) fn definitions(face: Typeface, system: SystemFonts) -> (FontDefinitions, bool) {
     let mut defs = FontDefinitions::default();
     let add = |defs: &mut FontDefinitions, key: &str, data: FontData| {
         defs.font_data.insert(key.into(), Arc::new(data));
