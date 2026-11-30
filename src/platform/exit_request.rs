@@ -26,11 +26,7 @@ pub const EXIT_WAIT: Duration = Duration::from_secs(10);
 /// `Local\GlassMixer.Exit.<hash>`: one event per executable path and logon session.
 fn event_name(exe: &Path) -> String {
     // FNV-1a over the lower-cased path; Windows paths are case-insensitive.
-    let hash = exe
-        .to_string_lossy()
-        .to_lowercase()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3));
+    let hash = super::path_hash(&exe.to_string_lossy(), 0xcbf2_9ce4_8422_2325, 0x0000_0100_0000_01b3) as u64;
     format!("Local\\GlassMixer.Exit.{hash:016X}")
 }
 
