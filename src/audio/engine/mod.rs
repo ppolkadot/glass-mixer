@@ -645,6 +645,70 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn app_key_prefers_package_then_path_then_pid() {
+        let mut info = process::ProcessInfo {
+            exe_path: Some(r"C:\Apps\Mixer.exe".into()),
+            aumid: Some("Package.App".into()),
+            description: None,
+        };
+        assert_eq!(app_key(&info, 42), AppKey::Package("package.app".into()));
+        info.aumid = None;
+        assert_eq!(app_key(&info, 42), AppKey::Exe(r"c:\apps\mixer.exe".into()));
+        info.exe_path = None;
+        assert_eq!(app_key(&info, 42), AppKey::Pid(42));
+    }
+
+    #[test]
+    fn fatal_audio_errors_are_classified() {
+        use crate::audio::com::{AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING, is_fatal};
+        for code in [
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_SERVICE_NOT_RUNNING,
+            windows::core::HRESULT(0x80010108u32 as i32),
+            windows::core::HRESULT(0x800706BAu32 as i32),
+            windows::core::HRESULT(0x800706BEu32 as i32),
+        ] {
+            assert!(is_fatal(code));
+        }
+        assert!(!is_fatal(windows::Win32::Foundation::E_ACCESSDENIED));
+    }
+
+    #[test]
+    fn reductions_active_tracks_solo_focus_mic_and_pending_restore() {
+        let reduction = Reduction { factor: 0.5, mute: false };
+        let mut r = Reductions {
+            solo: None,
+            solo_level: reduction,
+            focus_rules: Vec::new(),
+            foreground: None,
+            mic: None,
+            mic_active: false,
+            ledger: Ledger::default(),
+        };
+        assert!(!r.active());
+        r.solo = Some(AppKey::Pid(1));
+        assert!(r.active());
+        r.solo = None;
+        r.focus_rules.push((AppKey::Pid(1), reduction));
+        r.foreground = Some(AppKey::Pid(2));
+        assert!(r.active());
+        r.foreground = None;
+        r.mic_active = true;
+        assert!(r.active());
+        r.mic_active = false;
+        r.ledger.reconcile("session", Level { volume: 1.0, muted: false }, Some(reduction));
+        assert!(r.active());
+    }
+
+    #[test]
+    fn preset_notices_cover_success_missing_none_and_failure() {
+        assert_eq!(PresetOutcome { applied: 1, missing: 0, failed: vec![] }.notice().0, NoticeLevel::Info);
+        assert_eq!(PresetOutcome { applied: 1, missing: 1, failed: vec![] }.notice().0, NoticeLevel::Info);
+        assert_eq!(PresetOutcome { applied: 0, missing: 1, failed: vec![] }.notice().0, NoticeLevel::Warning);
+        assert_eq!(PresetOutcome { applied: 1, missing: 0, failed: vec!["app".into()] }.notice().0, NoticeLevel::Error);
+    }
+
+    #[test]
     fn coalesces_volume_commands_per_target() {
         let mut cmds = Vec::new();
         let a = AppKey::Pid(1);
