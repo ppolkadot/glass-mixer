@@ -79,6 +79,8 @@ pub(super) struct Engine {
     /// Sessions of every active output, the default's first. Apps set to use
     /// another device play there, and must stay visible and controllable.
     sessions: Vec<SessionSet>,
+    capture_sessions: Option<SessionSet>,
+    capture_active: bool,
     extra_endpoints: HashMap<String, Endpoint>,
     endpoint_errors: HashMap<String, String>,
     devices_loaded: bool,
@@ -140,6 +142,8 @@ impl Engine {
             output: None,
             input: None,
             sessions: Vec::new(),
+            capture_sessions: None,
+            capture_active: false,
             extra_endpoints: HashMap::new(),
             endpoint_errors: HashMap::new(),
             devices_loaded: false,
@@ -265,6 +269,36 @@ impl Engine {
             if *self.snapshot_properties != self.properties {
                 self.snapshot_properties = Arc::new(self.properties.clone());
             }
+        }
+        if dirty.devices {
+            if self.reductions.mic.is_none() || self.input.is_none() {
+                self.capture_sessions = None;
+            } else if let Some(input) = &self.input
+                && self.capture_sessions.as_ref().is_none_or(|set| set.device_id != input.id)
+            {
+                self.capture_sessions = match SessionSet::open(&input.device, input.id.clone(), self.tx.clone()) {
+                    Ok(sessions) => Some(sessions),
+                    Err(e) => {
+                        log::warn!("couldn't monitor capture sessions: {e}");
+                        None
+                    }
+                };
+            }
+        }
+        if dirty.sessions
+            && let Some(capture) = self.capture_sessions.as_mut()
+            && let Err(e) = capture.sync(&self.tx)
+        {
+            log::warn!("couldn't refresh capture sessions: {e}");
+            self.capture_sessions = None;
+        }
+        if dirty.devices || dirty.sessions || dirty.values {
+            self.capture_active = self.reductions.mic.is_some()
+                && self.input.is_some()
+                && self
+                    .capture_sessions
+                    .as_ref()
+                    .is_none_or(|set| set.unreadable || set.sessions.iter().any(Session::is_active));
         }
         if dirty.sessions || dirty.devices {
             for set in &mut self.sessions {

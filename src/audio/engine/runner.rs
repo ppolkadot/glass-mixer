@@ -246,6 +246,7 @@ impl Runner {
                 self.mic.clone_from(config);
                 self.mic_gate.reset();
                 self.sync_automation();
+                self.dirty.devices = true;
                 return;
             }
             Command::SetSoloOptions { factor, mute } => {
@@ -487,7 +488,9 @@ impl Runner {
         if let Some(t) = self.focus.due(FOCUS_SETTLE) {
             consider(t);
         }
-        if self.engine.is_some() && self.mic.is_some() {
+        if self.mic.is_some()
+            && self.engine.as_ref().is_some_and(|engine| engine.capture_active || self.mic_gate.active())
+        {
             consider(self.last_mic_poll + MIC_INTERVAL);
         }
         deadline.map(|d| d.saturating_duration_since(now))
@@ -512,10 +515,14 @@ impl Runner {
             && now.duration_since(self.last_mic_poll) >= MIC_INTERVAL
         {
             self.last_mic_poll = now;
-            if self.mic_gate.update(&mic.gate, engine.input_peak(), now) {
+            let peak = if engine.capture_active { engine.input_peak() } else { -1.0 };
+            if self.mic_gate.update(&mic.gate, peak, now) {
                 log::debug!("microphone ducking {}", if self.mic_gate.active() { "started" } else { "ended" });
                 changed = true;
             }
+        }
+        if self.engine.as_ref().is_some_and(|engine| !engine.capture_active) && !self.mic_gate.active() {
+            self.mic_gate.reset();
         }
         if changed {
             self.sync_automation();

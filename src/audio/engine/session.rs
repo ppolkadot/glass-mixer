@@ -62,6 +62,7 @@ pub(super) struct SessionSet {
     notifier: IAudioSessionNotification,
     pub(super) sessions: Vec<Session>,
     pub(super) processes: HashMap<u32, ProcessEntry>,
+    pub(super) unreadable: bool,
 }
 
 pub(super) struct ProcessEntry {
@@ -75,7 +76,8 @@ impl SessionSet {
         let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None)? };
         let notifier = SessionCreatedNotifier::create(tx.clone());
         unsafe { manager.RegisterSessionNotification(&notifier)? };
-        let mut set = Self { device_id, manager, notifier, sessions: Vec::new(), processes: HashMap::new() };
+        let mut set =
+            Self { device_id, manager, notifier, sessions: Vec::new(), processes: HashMap::new(), unreadable: false };
         // Enumerating after registering is required for creation notifications to be delivered.
         let _ = set.sync(&tx)?;
         Ok(set)
@@ -86,6 +88,7 @@ impl SessionSet {
     }
 
     pub(super) fn sync(&mut self, tx: &Sender<Msg>) -> WinResult<Vec<u32>> {
+        self.unreadable = false;
         let mut exited_pids = Vec::new();
         for (&pid, entry) in &self.processes {
             if entry.watch.as_ref().is_some_and(ProcessWatch::has_exited) {
@@ -110,6 +113,7 @@ impl SessionSet {
                 Ok(None) => continue,
                 Err(e) if is_fatal(e.code()) => return Err(e),
                 Err(e) => {
+                    self.unreadable = true;
                     log::warn!("skipping unreadable audio session {i}: {e}");
                     continue;
                 }
@@ -123,12 +127,15 @@ impl SessionSet {
                     if self.has_exited(session.pid) {
                         continue;
                     }
-                    log::debug!("session added: {} ({:?})", session.name, session.key);
+                    log::debug!("session added: {} (app {:016x})", session.name, session.key.log_id());
                     seen.insert(instance_id);
                     self.sessions.push(session);
                 }
                 Err(e) if is_fatal(e.code()) => return Err(e),
-                Err(e) => log::warn!("couldn't open audio session: {e}"),
+                Err(e) => {
+                    self.unreadable = true;
+                    log::warn!("couldn't open audio session: {e}");
+                }
             }
         }
         for (&pid, entry) in &self.processes {
@@ -180,6 +187,10 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn is_active(&self) -> bool {
+        unsafe { self.control.GetState() }.map_or(true, |state| state == AudioSessionStateActive)
+    }
+
     fn open(
         control: IAudioSessionControl2,
         instance_id: String,
