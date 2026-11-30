@@ -66,6 +66,15 @@ impl Dirty {
     }
 }
 
+fn report_apply_error(dirty: &mut Dirty, shared: &Shared, err: ApplyError) {
+    if let ApplyError::Windows(_, e) = &err
+        && is_fatal(e.code())
+    {
+        dirty.rebuild = true;
+    }
+    shared.push_notice(NoticeLevel::Error, err.to_string());
+}
+
 pub(crate) fn run(rx: Receiver<Msg>, tx: Sender<Msg>, shared: Arc<Shared>, profile: Option<std::path::PathBuf>) {
     let _com = ComGuard::multithreaded();
     let _power = PowerWatch::register(tx.clone());
@@ -271,12 +280,7 @@ impl Runner {
                     Ok(Some(announcement)) => self.shared.push_announcement(announcement),
                     Ok(None) => {}
                     Err(err) => {
-                        if let ApplyError::Windows(_, e) = &err
-                            && is_fatal(e.code())
-                        {
-                            self.dirty.rebuild = true;
-                        }
-                        self.shared.push_notice(NoticeLevel::Error, err.to_string());
+                        report_apply_error(&mut self.dirty, &self.shared, err);
                     }
                 }
                 if matches!(cmd, Command::ToggleSolo { .. } | Command::EndSolo) {
@@ -312,13 +316,8 @@ impl Runner {
                     }
                 }
                 Err(err) => {
-                    if let ApplyError::Windows(_, e) = &err
-                        && is_fatal(e.code())
-                    {
-                        self.dirty.rebuild = true;
-                    }
                     self.dirty.values = true;
-                    self.shared.push_notice(NoticeLevel::Error, err.to_string());
+                    report_apply_error(&mut self.dirty, &self.shared, err);
                 }
             }
             return;
@@ -354,15 +353,10 @@ impl Runner {
                 self.dirty.devices |= dirty_devices;
             }
             Err(err) => {
-                if let ApplyError::Windows(_, e) = &err
-                    && is_fatal(e.code())
-                {
-                    self.dirty.rebuild = true;
-                }
                 // Re-read so the UI shows the real value, not the rejected one.
                 self.dirty.values = true;
                 self.dirty.sessions = true;
-                self.shared.push_notice(NoticeLevel::Error, err.to_string());
+                report_apply_error(&mut self.dirty, &self.shared, err);
             }
         }
     }
