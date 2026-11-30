@@ -123,6 +123,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_line_quotes_the_executable_and_starts_minimized() {
+        let expected = format!("\"{}\" {MINIMIZED_ARG}", std::env::current_exe().unwrap().display());
+        assert_eq!(command_line().as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
     fn extracts_registered_executable_without_guessing_ambiguous_paths() {
         assert_eq!(
             registered_exe(r#""C:\Program Files\Glass Mixer\glass-mixer.exe" --minimized"#),

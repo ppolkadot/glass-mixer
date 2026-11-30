@@ -288,6 +288,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn executable_comparison_normalizes_case_and_extended_prefix() {
+        let path = std::path::Path::new(r"C:\Apps\Mixer.exe");
+        assert!(same_executable(r"\\?\c:\apps\mixer.exe", path));
+        assert!(!same_executable(r"C:\Apps\other.exe", path));
+    }
+
+    #[test]
     fn candidate_filter_skips_exited_and_inaccessible_processes() {
         assert_eq!(keep_candidate(Ok(true)), Ok(true));
         assert_eq!(keep_candidate(Ok(false)), Ok(false));
