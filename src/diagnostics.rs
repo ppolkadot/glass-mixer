@@ -218,8 +218,7 @@ pub fn utc(unix_seconds: u64) -> (u64, u64, u64, u64, u64, u64) {
 }
 
 pub fn file_name(unix_seconds: u64) -> String {
-    let (y, mo, d, h, mi, s) = utc(unix_seconds);
-    format!("glass-mixer-diagnostics-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.txt")
+    crate::transfer::timestamped_file_name("glass-mixer-diagnostics", "txt", unix_seconds)
 }
 
 fn yes(value: bool) -> &'static str {
@@ -421,21 +420,7 @@ pub fn save(report: &str, dir: &Path, unix_seconds: u64) -> io::Result<PathBuf> 
     std::fs::create_dir_all(dir)?;
     let path = dir.join(file_name(unix_seconds));
     std::fs::write(&path, report)?;
-    let mut reports: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("glass-mixer-diagnostics-") && n.ends_with(".txt"))
-        })
-        .collect();
-    // Names sort by date because the timestamp is in them.
-    reports.sort();
-    let excess = reports.len().saturating_sub(KEEP_REPORTS);
-    for old in &reports[..excess] {
-        let _ = std::fs::remove_file(old);
-    }
+    crate::transfer::prune_timestamped(dir, "glass-mixer-diagnostics-", ".txt", KEEP_REPORTS, None, false)?;
     Ok(path)
 }
 
