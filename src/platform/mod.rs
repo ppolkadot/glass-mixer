@@ -17,6 +17,10 @@ pub mod window;
 
 use windows::core::HSTRING;
 
+fn path_hash(path: &str, offset: u128, prime: u128) -> u128 {
+    path.to_lowercase().bytes().fold(offset, |hash, byte| (hash ^ u128::from(byte)).wrapping_mul(prime))
+}
+
 /// Reads a `REG_DWORD` from `HKEY_CURRENT_USER`/`HKEY_LOCAL_MACHINE`.
 pub(crate) fn reg_dword(root: windows::Win32::System::Registry::HKEY, subkey: &str, value: &str) -> Option<u32> {
     use windows::Win32::System::Registry::{RRF_RT_REG_DWORD, RegGetValueW};

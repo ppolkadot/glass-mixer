@@ -26,9 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 fn tray_guid(path: &str) -> u128 {
     // Windows binds unsigned GUID icons to the executable path. Use an explicit
     // stable hash so installed, portable and development builds do not collide.
-    path.to_lowercase().bytes().fold(0x6c62272e07bb014262b821756295c58du128, |hash, byte| {
-        (hash ^ byte as u128).wrapping_mul(0x0000000001000000000000000000013b)
-    })
+    super::path_hash(path, 0x6c62272e07bb014262b821756295c58d, 0x0000000001000000000000000000013b)
 }
 
 #[derive(Default)]
