@@ -407,6 +407,22 @@ fn parse_settings(bytes: &[u8]) -> Result<Settings, String> {
     Ok(settings)
 }
 
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    let tmp = path.with_extension(format!("{extension}.tmp"));
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[derive(Debug)]
 pub enum LoadOutcome {
     Loaded(Settings),
@@ -529,23 +545,18 @@ impl SettingsStore {
         if let Some(dir) = backup.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = backup.with_extension("json.tmp");
-        let write_result = (|| -> io::Result<()> {
+        #[cfg(test)]
+        if self.fail_backup_commit {
+            let tmp = backup.with_extension("json.tmp");
             let mut file = fs::File::create(&tmp)?;
-            #[cfg(test)]
-            if self.fail_backup_commit {
-                let partial = &original[..original.len().min(8)];
-                io::Write::write_all(&mut file, partial)?;
-                file.sync_all()?;
-                return Err(io::Error::other("simulated backup commit failure after partial write"));
-            }
-            io::Write::write_all(&mut file, original)?;
+            io::Write::write_all(&mut file, &original[..original.len().min(8)])?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, backup)
-        })();
+            let _ = fs::remove_file(tmp);
+            return Err(io::Error::other("simulated backup commit failure after partial write"));
+        }
+        let write_result = write_atomically(backup, original);
         if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp);
             log::warn!("couldn't back up version {version} settings: {err}");
             return Err(err);
         }
@@ -596,22 +607,11 @@ impl SettingsStore {
         if fs::read(&backup).is_ok_and(|saved| saved == original) {
             return Ok(());
         }
-        let tmp = self.path.with_extension("json.bad.tmp");
-        let result = (|| -> io::Result<()> {
-            let mut file = fs::File::create(&tmp)?;
-            io::Write::write_all(&mut file, original)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &backup)?;
-            if fs::read(&backup)? != original {
-                return Err(io::Error::other("the damaged settings backup did not match the original bytes"));
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
+        write_atomically(&backup, original)?;
+        if fs::read(&backup)? != original {
+            return Err(io::Error::other("the damaged settings backup did not match the original bytes"));
         }
-        result
+        Ok(())
     }
 
     pub fn load(&self) -> LoadOutcome {
@@ -737,19 +737,7 @@ impl SettingsStore {
             to_save.version = SETTINGS_VERSION;
         }
         let json = serde_json::to_string_pretty(&to_save).map_err(io::Error::other)?;
-        let tmp = self.path.with_extension("json.tmp");
-        let write_result = (|| -> io::Result<()> {
-            let mut file = fs::File::create(&tmp)?;
-            io::Write::write_all(&mut file, json.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.path)
-        })();
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-        Ok(())
+        write_atomically(&self.path, json.as_bytes())
     }
 }
 
