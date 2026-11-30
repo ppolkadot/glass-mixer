@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 (2026-11-30)
+
+Package details and checksums are in [the release record](docs/releases/0.7.1.md).
 
 ### Fixed
 
