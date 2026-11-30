@@ -37,7 +37,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $global:LASTEXITCODE = 0
-& (Join-Path $PSScriptRoot 'check-version.ps1') -Exe (Join-Path $root 'target\release\glass-mixer.exe')
+& (Join-Path $PSScriptRoot 'check-version.ps1') -Exe (Join-Path $root 'target\release\glass-mixer.exe') -AllowUnreleased:$AllowUnreleased
 if ($LASTEXITCODE -ne 0) { throw 'The built executable has the wrong version.' }
 
 # Optional certificate-store signing. Set GLASS_MIXER_SIGN_CERT_SHA1 to the
