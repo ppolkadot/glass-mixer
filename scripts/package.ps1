@@ -12,7 +12,14 @@
   verified last (scripts\verify-package.ps1).
 
   Run from the repository root:  powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+
+.PARAMETER AllowUnreleased
+  Passed to the version check, so a development build can be packaged while
+  CHANGELOG.md still has an Unreleased section. Releases never pass it.
 #>
+param(
+    [switch]$AllowUnreleased
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -21,7 +28,7 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
 $numeric = ((($version -split '[-+]')[0]) + '.0')
 Write-Host "Glass Mixer $version"
 $global:LASTEXITCODE = 0
-& (Join-Path $PSScriptRoot 'check-version.ps1')
+& (Join-Path $PSScriptRoot 'check-version.ps1') -AllowUnreleased:$AllowUnreleased
 if ($LASTEXITCODE -ne 0) { throw 'The version check failed.' }
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
