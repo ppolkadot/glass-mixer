@@ -132,6 +132,7 @@ pub struct MixerApp {
     backdrop_rejection: BackdropRejection,
     hwnd: Option<Hwnd>,
     appearance_watch: Option<window::AppearanceWatch>,
+    caption: Option<crate::platform::caption::Caption>,
     tray: Option<Tray>,
     tray_rx: Receiver<TrayAction>,
     exit_listener: Option<ExitListener>,
@@ -282,6 +283,7 @@ impl MixerApp {
             backdrop_rejection: BackdropRejection::default(),
             hwnd,
             appearance_watch: hwnd.and_then(|h| window::AppearanceWatch::attach(h, ctx.clone())),
+            caption: hwnd.and_then(|h| crate::platform::caption::Caption::attach(h, ctx.clone())),
             tray,
             tray_rx,
             exit_listener,
@@ -627,12 +629,41 @@ impl MixerApp {
             log::error!("saving settings on exit failed: {e}");
         }
         self.appearance_watch = None;
+        self.caption = None;
         self.tray = None;
         self.hotkeys = None;
         self.foreground = None;
         self.audio.shutdown();
         self.icons.shutdown();
         log::info!("shutdown complete");
+    }
+
+    fn finish_title_bar(
+        &self,
+        ui: &egui::Ui,
+        bar: &TitleBar,
+        lights: Option<(&[egui::Response; 3], crate::ui::widgets::WindowControlsState)>,
+        dock: Option<egui::Rect>,
+    ) {
+        use crate::platform::caption::{Layout, toggle_zoom};
+        use crate::ui::widgets::{WindowAction, paint_window_controls};
+        let (Some(caption), Some(hwnd), Some((lights, state))) = (&self.caption, self.hwnd, lights) else {
+            return;
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let mut controls = vec![caption_rect(lights[0].rect, ppp), caption_rect(lights[1].rect, ppp)];
+        controls.extend(dock.map(|r| caption_rect(r, ppp)));
+        caption.set_layout(Layout {
+            height: (bar.height * ppp).ceil() as i32,
+            controls,
+            zoom: Some(caption_rect(lights[2].rect, ppp)),
+        });
+        match paint_window_controls(ui, &self.look, lights, state) {
+            WindowAction::Close => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
+            WindowAction::Minimize => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
+            WindowAction::Zoom => toggle_zoom(hwnd),
+            WindowAction::None => {}
+        }
     }
 
     fn track_window(&mut self, ctx: &egui::Context, shown: bool) {
@@ -675,6 +706,54 @@ fn send_audio_preferences(audio: &AudioHandle, settings: &Settings) {
         reduction: Reduction { factor: keep(mic.keep_percent), mute: false },
         targets: mic.targets.clone(),
     })));
+}
+
+/// Where the custom title bar puts the window controls and the view switcher.
+/// The controls share the switcher's row when the window is wide enough;
+/// otherwise they get a row of their own above it.
+struct TitleBar {
+    /// Height of the draggable area, in points.
+    height: f32,
+    /// Top margin of the content below.
+    content_top: f32,
+    lights_center: egui::Pos2,
+    dock_width: f32,
+    /// The dock's left edge, relative to the padded content.
+    dock_offset: f32,
+}
+
+const DOCK_MAX_WIDTH: f32 = 348.0;
+const DOCK_MIN_SHARED_WIDTH: f32 = 280.0;
+
+impl TitleBar {
+    fn new(full: egui::Rect, look: &Look, resize_top: Option<f32>) -> Self {
+        use crate::ui::widgets::{DOCK_HEIGHT, LIGHT_PITCH, LIGHT_TARGET_HEIGHT, LIGHTS_WIDTH};
+        let pad = look.m.pad;
+        let available = full.width() - 2.0 * pad;
+        let reserve = LIGHTS_WIDTH + look.m.gap;
+        let shared = resize_top.is_some() && available - reserve >= DOCK_MIN_SHARED_WIDTH;
+        let dock_width = (available - if shared { reserve } else { 0.0 }).min(DOCK_MAX_WIDTH);
+        let dock_offset = ((available - dock_width) / 2.0).max(if shared { reserve } else { 0.0 });
+        let row_top = pad.max(resize_top.unwrap_or(0.0).ceil());
+        let row_height = if shared { DOCK_HEIGHT } else { LIGHT_TARGET_HEIGHT };
+        let height = if resize_top.is_some() { row_top + row_height } else { 0.0 };
+        Self {
+            height,
+            content_top: if resize_top.is_some() && !shared { height } else { row_top },
+            lights_center: egui::pos2(full.left() + pad + LIGHT_PITCH / 2.0, full.top() + row_top + row_height / 2.0),
+            dock_width,
+            dock_offset,
+        }
+    }
+}
+
+fn caption_rect(r: egui::Rect, ppp: f32) -> windows::Win32::Foundation::RECT {
+    windows::Win32::Foundation::RECT {
+        left: (r.left() * ppp).round() as i32,
+        top: (r.top() * ppp).floor() as i32,
+        right: (r.right() * ppp).round() as i32,
+        bottom: (r.bottom() * ppp).ceil() as i32,
+    }
 }
 
 fn record_window_geometry(
@@ -823,6 +902,8 @@ impl eframe::App for MixerApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        use crate::ui::widgets::{Symbol, WindowControlsState, top_dock_menu, window_controls};
+
         let look = self.look;
         ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, look.p.base);
         let snapshot = self.audio.snapshot();
@@ -836,24 +917,38 @@ impl eframe::App for MixerApp {
         let (mut save_report, mut copy_report) = (false, false);
         let (mut export_now, mut check_now, mut import_now) = (false, false, false);
 
-        egui::Frame::NONE.inner_margin(Margin::same(look.m.pad as i8)).show(ui, |ui| {
+        let ppp = ui.ctx().pixels_per_point();
+        let resize_top = self.caption.as_ref().map(|caption| caption.top_resize_px() as f32 / ppp);
+        let bar = TitleBar::new(ui.max_rect(), &look, resize_top);
+        let lights = self.caption.as_ref().map(|caption| {
+            let viewport = ui.ctx().input(|i| (i.viewport().focused, i.viewport().maximized));
+            let state = WindowControlsState {
+                focused: viewport.0.unwrap_or(true),
+                maximized: viewport.1.unwrap_or(false),
+                zoom_hovered: caption.zoom_hovered(),
+                zoom_pressed: caption.zoom_pressed(),
+            };
+            (window_controls(ui, bar.lights_center, state.maximized), state)
+        });
+        let margin = Margin { top: bar.content_top as i8, ..Margin::same(look.m.pad as i8) };
+        let dock = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let look = self.look;
             let previous_view = self.view;
-            ui.vertical_centered(|ui| {
-                let width = ui.available_width().min(348.0);
-                crate::ui::widgets::top_dock_menu(
+            let dock = ui.horizontal_top(|ui| {
+                ui.add_space(bar.dock_offset);
+                top_dock_menu(
                     ui,
                     &look,
                     &mut self.view,
                     &[
-                        (View::Mixer, crate::ui::widgets::Symbol::SlidersHorizontal, "Mixer"),
-                        (View::Devices, crate::ui::widgets::Symbol::HifiSpeaker, "Devices"),
-                        (View::Presets, crate::ui::widgets::Symbol::SliderVertical3, "Profiles"),
-                        (View::Settings, crate::ui::widgets::Symbol::Gear, "Settings"),
+                        (View::Mixer, Symbol::SlidersHorizontal, "Mixer"),
+                        (View::Devices, Symbol::HifiSpeaker, "Devices"),
+                        (View::Presets, Symbol::SliderVertical3, "Profiles"),
+                        (View::Settings, Symbol::Gear, "Settings"),
                     ],
-                    width,
-                );
+                    bar.dock_width,
+                )
             });
             if self.view != previous_view {
                 match self.view {
@@ -941,6 +1036,7 @@ impl eframe::App for MixerApp {
                     ),
                 }
             });
+            dock.inner
         });
 
         if self.settings != self.settings_seen {
@@ -990,6 +1086,7 @@ impl eframe::App for MixerApp {
         if import_now {
             self.confirm_import();
         }
+        self.finish_title_bar(ui, &bar, lights.as_ref().map(|(r, s)| (r, *s)), dock.inner);
         draw_toasts(ui, &mut self.toasts, &look);
     }
 
@@ -1037,6 +1134,40 @@ fn apply_style_if_changed(ctx: &egui::Context, seen: &mut Option<(Look, bool)>, 
 mod tests {
     use super::*;
     use crate::settings::Density;
+
+    #[test]
+    fn title_bar_light_targets_clear_the_resize_band_at_fractional_scales() {
+        use crate::ui::widgets::window_control_rects;
+
+        for density in [Density::Comfortable, Density::Compact] {
+            let look = crate::ui::test_support::Harness::new(density).look;
+            for (ppp, resize_px) in [(1.0, 8), (1.25, 10), (1.5, 12), (1.75, 14), (2.0, 16), (1.3, 11)] {
+                for width in [360.0, 480.0] {
+                    let full = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0));
+                    let bar = TitleBar::new(full, &look, Some(resize_px as f32 / ppp));
+                    let rects = window_control_rects(bar.lights_center);
+                    for rect in rects {
+                        let px = caption_rect(rect, ppp);
+                        assert_eq!(rect.size(), egui::vec2(20.0, 28.0));
+                        assert!(px.top >= resize_px && px.bottom <= (bar.height * ppp).ceil() as i32);
+                    }
+                    assert!(
+                        rects
+                            .windows(2)
+                            .all(|pair| { caption_rect(pair[0], ppp).right == caption_rect(pair[1], ppp).left })
+                    );
+                    let dock_left = look.m.pad + bar.dock_offset;
+                    assert!(dock_left + bar.dock_width <= width - look.m.pad);
+                    if width == 480.0 {
+                        assert_eq!(bar.height, bar.content_top + crate::ui::widgets::DOCK_HEIGHT);
+                        assert!(dock_left >= rects[2].right() + look.m.gap);
+                    } else {
+                        assert_eq!(bar.height, bar.content_top);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn an_import_discards_a_rename_draft_even_for_a_profile_of_the_same_name() {

@@ -573,6 +573,7 @@ Windows change ─► callback ─► Msg::*Changed ─► engine re-reads ─�
 | `src/platform/hotkeys.rs` | ~822 | Blocking Win32 hotkey worker thread and synthetic registration test seam |
 | `src/platform/hotkey_model.rs` | ~438 | Pure shortcut chord/target parsing, validation, and settings serialization |
 | `src/platform/icons.rs` | ~743 | `IconService` (request / retry / prune / take_ready / shutdown), LRU cache, HBITMAP/HICON to RGBA |
+| `src/platform/caption.rs` | ~300 | `Caption` (custom title bar subclass: caption removal, hit testing, Snap Layouts zoom control, work-area maximize), `Layout`, `toggle_zoom` |
 | `src/platform/window.rs` | ~333 | `Hwnd`, show / hide / cloak / visibility, physical window position, `activate_existing_instance`, `WM_SETTINGCHANGE`/`WM_DPICHANGED` wake subclass |
 | `src/platform/exit_request.rs` | ~346 | Clean `--exit` coordination for portable and installed upgrades |
 | `src/platform/foreground.rs` | ~158 | Out-of-context `EVENT_SYSTEM_FOREGROUND` hook thread for focus rules |
@@ -708,9 +709,18 @@ error.
     typography with `trak` tracking.** `ui/typography.rs` maps semantic UI
     roles to weight and point size and applies Polaris letter-spacing via
     `LayoutJob` when Polaris is active (leaving Windows/Segoe UI unspaced).
-24. **Native Win32 title bar with `DWMWA_BORDER_COLOR` (no custom client-area
-    title bar in 0.6.0)** so Windows Snap Layouts, caption buttons, and system
-    menu behavior remain native.
+24. **Custom title bar with window controls drawn in egui (unreleased).**
+    `platform/caption.rs` subclasses the window: it drops `WS_DLGFRAME` (and
+    keeps it off through `WM_STYLECHANGING`, because winit rebuilds styles) so
+    DWM draws no caption buttons over the extended glass frame, extends the
+    client area to the top in `WM_NCCALCSIZE`, answers `WM_NCHITTEST` with
+    `HTTOP` / `HTCAPTION` / `HTCLIENT` for the resize edge, drag area and egui
+    controls, and keeps maximize inside the monitor work area in
+    `WM_GETMINMAXINFO`. The zoom control answers `HTMAXBUTTON` so Snap Layouts
+    still appears; its press and release arrive as non-client messages and the
+    subclass toggles maximize itself. The thick frame, system menu and
+    min/max styles stay for resize borders, shadow, rounded corners, Snap and
+    the taskbar. `DWMWA_BORDER_COLOR` is unchanged.
 
 ---
 
