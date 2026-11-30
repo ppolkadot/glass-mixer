@@ -208,9 +208,35 @@ pub fn exports_dir(settings_path: &Path) -> PathBuf {
     settings_path.parent().map_or_else(|| PathBuf::from("exports"), |dir| dir.join("exports"))
 }
 
-fn file_name(prefix: &str, unix_seconds: u64) -> String {
+pub(crate) fn timestamped_file_name(prefix: &str, extension: &str, unix_seconds: u64) -> String {
     let (y, mo, d, h, mi, s) = diagnostics::utc(unix_seconds);
-    format!("{prefix}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.json")
+    format!("{prefix}-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.{extension}")
+}
+
+pub(crate) fn prune_timestamped(
+    dir: &Path,
+    prefix: &str,
+    extension: &str,
+    keep: usize,
+    protected: Option<&Path>,
+    files_only: bool,
+) -> io::Result<()> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| protected != Some(path.as_path()) && (!files_only || path.is_file()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(extension))
+        })
+        .collect();
+    entries.sort_by_key(|path| path.file_stem().map(|stem| stem.to_owned()));
+    let excess = entries.len().saturating_sub(keep);
+    for old in &entries[..excess] {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
 }
 
 /// Writes `text` as `<prefix>-<date>.json` in `dir`. Automatic backups keep only
@@ -221,7 +247,7 @@ pub fn save(dir: &Path, prefix: &str, unix_seconds: u64, text: &str) -> io::Resu
         return Err(io::Error::new(io::ErrorKind::InvalidInput, TOO_LARGE));
     }
     std::fs::create_dir_all(dir)?;
-    let name = file_name(prefix, unix_seconds);
+    let name = timestamped_file_name(prefix, "json", unix_seconds);
     let stem = name.trim_end_matches(".json");
     // Pruning can remove the original unsuffixed name. Continue after the
     // surviving suffixes so a new backup is never sorted as the oldest one.
@@ -258,22 +284,8 @@ pub fn save(dir: &Path, prefix: &str, unix_seconds: u64, text: &str) -> io::Resu
     }
     drop(file);
     if prefix == BACKUP_PREFIX {
-        let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p != &path && p.is_file())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(BACKUP_PREFIX) && n.ends_with(".json"))
-            })
-            .collect();
-        backups.sort_by_key(|p| p.file_stem().map(|s| s.to_owned()));
         // The backup just written always survives; keep the newest older ones beside it.
-        let excess = backups.len().saturating_sub(KEEP_BACKUPS.saturating_sub(1));
-        for old in &backups[..excess] {
-            let _ = std::fs::remove_file(old);
-        }
+        prune_timestamped(dir, BACKUP_PREFIX, ".json", KEEP_BACKUPS.saturating_sub(1), Some(&path), true)?;
     }
     Ok(path)
 }
@@ -432,7 +444,10 @@ mod tests {
         };
         assert_eq!(count(BACKUP_PREFIX), KEEP_BACKUPS, "the newest automatic backups are kept");
         assert_eq!(count(EXPORT_PREFIX), KEEP_BACKUPS + 3, "exports the user asked for are never deleted");
-        assert_eq!(file_name(EXPORT_PREFIX, 1_700_000_000), "glass-mixer-settings-20231114-221320.json");
+        assert_eq!(
+            timestamped_file_name(EXPORT_PREFIX, "json", 1_700_000_000),
+            "glass-mixer-settings-20231114-221320.json"
+        );
         assert_eq!(
             exports_dir(Path::new(r"C:\Users\x\AppData\Roaming\GlassMixer\settings.json")),
             PathBuf::from(r"C:\Users\x\AppData\Roaming\GlassMixer\exports")
