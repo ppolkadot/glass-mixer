@@ -1,5 +1,26 @@
 # Architecture
 
+## Recovered 0.7.1 structure
+
+The 0.7.0 merge unintentionally replaced most 0.6.0 source changes. The
+unreleased recovery restores them under the 0.7.0 interface. The audio engine
+is split into `audio/engine/` modules for the runner, sessions, endpoints,
+meters, routing, profiles, reductions and errors. `platform/hotkey_model.rs`
+holds the shortcut model, `platform/hotkeys.rs` the service, and
+`ui/hotkey_editor.rs` the editor. Toasts and the themed tray menu live in
+`ui/toasts.rs` and `platform/tray_menu.rs`.
+
+Snapshots share unchanged device lists and properties. Session volume and mute
+are read once per snapshot pass and updated in that pass after successful writes.
+Meters retain the 30 Hz rate and share application keys. Device properties are
+read after the Devices view is opened. Microphone ducking monitors default-input
+capture sessions and skips meter polls when capture is idle; if monitoring fails,
+it conservatively continues polling. A pending release still runs its timer.
+
+Settings saves retry with bounded backoff. Newer or lossy settings are backed up
+before replacement, and unknown fields over 64 KiB are dropped with a warning.
+Logs rotate while running. Diagnostic reports redact Unicode names and paths.
+
 ## Opt-in shortcuts, pins and profiles
 
 `platform/hotkeys.rs` owns a blocking Win32 message thread. It registers only
@@ -85,10 +106,10 @@ also cover that case, subject to the bound and a successful journal write.
 process ID and sends it to the engine, which resolves the app. A change takes
 effect after focus has stayed put for 250 ms (`automation::FocusSettle`), so
 alt-tabbing doesn't bounce levels; Glass Mixer's own windows are ignored.
-Microphone ducking reads the default input's peak at 20 Hz only while it is on;
-a gate needs speech for the attack time to start and silence for the release
-time to end. The capture meter reports a level only while some app is using
-the microphone.
+Microphone ducking reads the default input's peak at 20 Hz while capture is
+active. A gate needs speech for the attack time to start and silence for the
+release time to end. The capture meter reports a level only while some app is
+using the microphone.
 
 ## Per-app devices
 

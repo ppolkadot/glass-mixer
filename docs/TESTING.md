@@ -1,5 +1,68 @@
 # Testing
 
+## Unreleased recovery verification (2026-11-30)
+
+The recovery gate runs `cargo fmt --check`, `cargo clippy --locked
+--all-targets -- -D warnings`, `cargo test --locked`, and `cargo build
+--release --locked` for each commit. The UI follow-up passed the gate, both
+`lifecycle.ps1` renderers, `verify-ui.ps1`, and captured all four views in dark
+and light at both densities. Captures are in the scratch `target/ui-comparison`
+directory. The installed application and its settings and logs were not used.
+
+Monitored live audio runs snapshot volume and mute on all available sessions,
+run one ignored suite, compare the surviving sessions and restore differences.
+For B6, 13 audio tests and one device test passed; all seven sessions present
+before each run matched afterwards. The existing suites do not directly prove
+capture start/stop transitions for microphone ducking. A forced-process-crash
+recovery test, unplugging a secondary output, and a broken default input were
+not reproduced. The installer smoke was skipped because it touches the real
+installation. CI workflows have not been run on GitHub.
+
+Performance samples are medians of 15 interleaved debug runs. Foreground
+identity queries measured 101.092 versus 47.782 microseconds; snapshot lock
+holds on a synthetic 25-device case measured 0.523 versus 0.116 microseconds;
+synthetic device-list copies measured 7.390 versus 0.019 microseconds; a
+nine-session read-only simulation measured 829.599 versus 288.833 microseconds
+per pass; 25-key meter-map copies measured 2.103 versus 0.869 microseconds;
+two default-endpoint property reads measured 1037.580 versus 0.010 microseconds
+for the skipped branch; input-meter reads measured 13.452 versus 0.008
+microseconds for the idle skipped branch. These isolate operations and are not
+end-to-end latency measurements. `cargo bloat --release --crates` measured
+11.0 MiB of `.text` and a 26.0 MiB instrumented file; feature alternatives
+were not measured, so neither Vulkan nor simplelog features were removed.
+
+The local 0.7.0 release used Inno Setup 6.7.3. Chocolatey did not list that
+version; the maintainer chose the available 6.7.1 for the release workflow.
+The workflows and the pinned compiler setup remain unverified on GitHub.
+
+Recovery evidence at `recovery/0.7.1` (paths are relative to the repository):
+
+| Item | Evidence |
+| --- | --- |
+| WP-I1 | `src/platform/tray_menu.rs:296`, subclass uses shared state with interior mutability. |
+| WP-I2 | `src/platform/icons.rs:435`, DC drop guard covers failed DIB creation. |
+| WP-I3, I4 | `src/main.rs:95` and `src/platform/window.rs:91`, activation decisions and foreground check. |
+| WP-I5 | `src/app.rs:680`, `window_tracking_ignores_hidden_or_empty_frames_and_marks_real_changes`. |
+| WP-I6.1 | `src/audio/engine/mod.rs:1093`, `reductions_skip_nonfatal_session_errors_and_abort_on_fatal`. |
+| WP-I6.2 | `tests/audio_integration.rs:518`, `lowered_levels_come_back_when_the_engine_shuts_down_or_rebuilds`. |
+| WP-I6.3 | `src/audio/engine/mod.rs:1240`, `load_devices_without_engine_records_flag_without_error_notice`. |
+| WP-I6.4 | `src/audio/engine/routing.rs:121`, unknown routes are not cached; no dedicated cache test was found. |
+| WP-I6.5 | `src/transfer.rs:154`, `imports_plain_json_floats_without_false_precision_notes`. |
+| WP-I6.6 | `src/app.rs:409`, `failed_save_keeps_dirty_state_for_retry_and_toasts_once_per_streak`. |
+| WP-I6.7 | `src/audio/mod.rs:362`, `engine_panic_publishes_unavailable_and_error_notice`. |
+| WP-I6.8 | `src/audio/process.rs:147`, version strings use the returned UTF-16 length; no dedicated bounded-slice test was found. |
+| WP-I6.9 | `src/audio/engine/runner.rs:530`, `coalesces_volume_commands_per_target`. |
+| WP-I6.10 | `src/settings.rs:1261`, `mic_ducking_targets_are_normalized_deduplicated_and_capped`. |
+| F2, F3 | `src/transfer.rs:244`, `retention_preserves_the_current_backup_after_a_clock_rollback`, `oversized_transfer_files_are_refused_before_creating_the_destination`. |
+| F4, F5 | `src/audio/engine/runner.rs:160`, `FocusSettle`; `src/audio/attenuation.rs:106`, `record_written` and `finish_restore`; retry tests in `runner.rs`. |
+| F6, F7 | `src/platform/tray_menu.rs:157`, `set_palette`; `src/app.rs:1026`, `apply_style_if_changed` and its animation-preference test. |
+| 29a230e | `src/audio/engine/runner.rs`, `SnapshotRetry`; `src/audio/engine/mod.rs`, `session_retry_pending`; `src/audio/engine/routing.rs:133`, `route_result`. |
+| 76b9606, 5bd301f | `src/ui/presets.rs:462`, rename-by-name test; `src/app.rs:1042`, import draft test; `src/ui/presets.rs:482`, app-device dependency test. |
+| WP-H1/H2/H3 | `src/platform/window.rs:221`, appearance subclass; `src/platform/tray_menu.rs:196`, DPI menu; `src/platform/backdrop.rs:104`, `border_colorref`. |
+| WP-J1/J2 | `src/app.rs:125`, `settings_seen`; `src/platform/tray.rs:65`, `last_state`. |
+| WP-K5 | `src/main.rs:95`, `should_repair_startup_path` and its debug-profile test. |
+| WP-L1/L2/L3 | `src/platform/hotkey_model.rs`, `src/ui/hotkey_editor.rs`, `src/ui/toasts.rs`, `src/audio/engine/`; `all_sessions` at `src/audio/engine/mod.rs:175`, `unix_now` at `src/app.rs:483`. |
+
 > **Commit hashes.** On 2026-11-06 the repository history was rewritten to remove
 > co-author lines from commit messages. File contents did not change, but every commit
 > has a new hash, and the tags `v0.1.0`, `v0.3.0` and `v0.4.0` point to the new commits.

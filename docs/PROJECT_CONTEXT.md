@@ -4,7 +4,11 @@ The whole project in one document. It records what was asked, what was
 built and why, how it was checked, what is known to be missing or risky,
 and the context needed to continue the work.
 
-Last updated: 2026-11-06 (version `0.5.0`, released from `main`).
+Last updated: 2026-11-30 (unreleased recovery on top of version `0.7.0`).
+The 0.7.0 merge unintentionally reverted most 0.6.0 source work. This branch
+restores it under the 0.7.0 interface and completes the improvements described in
+[ARCHITECTURE.md](ARCHITECTURE.md). It has not been released or packaged.
+The older status and release descriptions below are historical.
 The v0.1.0 release record
 remains below; later changes and their verification are in
 [CHANGELOG.md](../CHANGELOG.md) and [TESTING.md](TESTING.md).
@@ -55,7 +59,7 @@ Status:
 - **0.4.0 contains the audit and final review corrections.** These cover
   software-rendered meters, bounded shutdown, safe settings recovery and
   per-installation exit handling (see [CHANGELOG.md](../CHANGELOG.md)).
-- **0.5.0 is the current version** (GitHub release `v0.5.0`).
+- **0.5.0 was a released version** (GitHub release `v0.5.0`).
   It adds per-app output routing, Solo, foreground and microphone-ducking
   rules, app names and pin ordering, settings export and import, a diagnostic
   report, the embedded Polaris typeface, and release automation (version
