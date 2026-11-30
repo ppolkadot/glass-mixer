@@ -809,18 +809,160 @@ pub fn segmented<T: PartialEq + Copy>(
     changed
 }
 
-/// Hover-revealed top dock menu bar with icon magnification. Returns `true`
-/// when the active selection changed.
+/// What the user asked of the window controls this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    None,
+    Close,
+    Minimize,
+    Zoom,
+}
+
+/// State of the window that the controls reflect.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowControlsState {
+    pub focused: bool,
+    pub maximized: bool,
+    /// Pointer over or pressing the zoom control (its input arrives as non-client messages).
+    pub zoom_hovered: bool,
+    pub zoom_pressed: bool,
+}
+
+const LIGHT_DIAMETER: f32 = 12.0;
+const LIGHT_GAP: f32 = 8.0;
+pub const LIGHT_PITCH: f32 = LIGHT_DIAMETER + LIGHT_GAP;
+pub const LIGHT_TARGET_HEIGHT: f32 = 28.0;
+pub const LIGHTS_WIDTH: f32 = LIGHT_PITCH * 3.0;
+
+pub fn window_control_rects(left_center: Pos2) -> [Rect; 3] {
+    std::array::from_fn(|i| {
+        let center = left_center + vec2(i as f32 * LIGHT_PITCH, 0.0);
+        Rect::from_center_size(center, vec2(LIGHT_PITCH, LIGHT_TARGET_HEIGHT))
+    })
+}
+
+pub fn window_controls(ui: &Ui, left_center: Pos2, maximized: bool) -> [Response; 3] {
+    let names = ["Close", "Minimize", if maximized { "Restore" } else { "Maximize" }];
+    let rects = window_control_rects(left_center);
+    std::array::from_fn(|i| {
+        let response = ui.interact(rects[i], ui.id().with(("window_control", i)), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, names[i]));
+        response
+    })
+}
+
+pub fn paint_window_controls(
+    ui: &Ui,
+    look: &Look,
+    responses: &[Response; 3],
+    state: WindowControlsState,
+) -> WindowAction {
+    let p = &look.p;
+    let colors =
+        [Color32::from_rgb(0xff, 0x5f, 0x57), Color32::from_rgb(0xfe, 0xbc, 0x2e), Color32::from_rgb(0x28, 0xc8, 0x40)];
+    let rims =
+        [Color32::from_rgb(0xe0, 0x44, 0x3e), Color32::from_rgb(0xde, 0xa1, 0x23), Color32::from_rgb(0x1a, 0xab, 0x29)];
+    let glyphs =
+        [Color32::from_rgb(0x4d, 0x00, 0x00), Color32::from_rgb(0x99, 0x57, 0x00), Color32::from_rgb(0x00, 0x65, 0x00)];
+    let group_hover =
+        state.zoom_hovered || state.zoom_pressed || responses.iter().any(|r| r.hovered() || r.has_focus());
+    let painter = ui.painter();
+    for (i, response) in responses.iter().enumerate() {
+        let center = response.rect.center();
+        let radius = LIGHT_DIAMETER / 2.0;
+        let hovered = if i == 2 { state.zoom_hovered } else { response.hovered() };
+        let pressed = if i == 2 { state.zoom_pressed } else { response.is_pointer_button_down_on() };
+        let glyph_color = if p.high_contrast {
+            let (fill, glyph) = if pressed { (p.text, p.surface) } else { (p.surface, p.text) };
+            let ring_width = if hovered && !pressed { 2.0 } else { 1.0 };
+            painter.circle(center, radius - ring_width / 2.0, fill, Stroke::new(ring_width, p.border));
+            glyph
+        } else {
+            let (fill, rim) = if state.focused || group_hover {
+                (colors[i], rims[i])
+            } else if p.dark {
+                (Color32::from_rgb(0x4d, 0x4d, 0x4f), Color32::from_rgb(0x3a, 0x3a, 0x3c))
+            } else {
+                (Color32::from_gray(0xdc), Color32::from_gray(0xc4))
+            };
+            let fill = if pressed { fill.lerp_to_gamma(Color32::BLACK, 0.18) } else { fill };
+            let ring_width = 0.75;
+            painter.circle(center, radius - ring_width / 2.0, fill, Stroke::new(ring_width, rim));
+            glyphs[i]
+        };
+        if group_hover || p.high_contrast {
+            paint_window_glyph(painter, center, i, state.maximized, glyph_color);
+        }
+        if response.gained_focus() {
+            response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+        }
+        if response.has_focus() {
+            painter.circle_stroke(center, radius + 2.0, Stroke::new(1.0, p.focus));
+        }
+    }
+    match responses.iter().position(Response::clicked) {
+        Some(0) => WindowAction::Close,
+        Some(1) => WindowAction::Minimize,
+        Some(_) => WindowAction::Zoom,
+        None => WindowAction::None,
+    }
+}
+
+fn paint_window_glyph(painter: &egui::Painter, c: Pos2, which: usize, maximized: bool, color: Color32) {
+    let stroke = Stroke::new(1.2, color);
+    let d = 2.6;
+    match which {
+        0 => {
+            painter.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
+            painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+        }
+        1 => {
+            painter.line_segment([c + vec2(-3.2, 0.0), c + vec2(3.2, 0.0)], stroke);
+        }
+        _ => {
+            // Two corner triangles: pointing outward to maximize, inward to restore.
+            let tl = if maximized {
+                vec![c + vec2(-0.8, -0.8), c + vec2(-3.8, -0.8), c + vec2(-0.8, -3.8)]
+            } else {
+                vec![c + vec2(-3.0, -3.0), c + vec2(0.5, -3.0), c + vec2(-3.0, 0.5)]
+            };
+            let br: Vec<Pos2> = tl.iter().map(|pt| c - (*pt - c)).collect();
+            painter.add(PathShape::convex_polygon(tl, color, Stroke::NONE));
+            painter.add(PathShape::convex_polygon(br, color, Stroke::NONE));
+        }
+    }
+}
+
+pub const DOCK_HEIGHT: f32 = 36.0;
+
+/// Draws the dock and returns the bounds of its visible controls for native hit testing.
 pub fn top_dock_menu<T: PartialEq + Copy>(
     ui: &mut Ui,
     look: &Look,
     value: &mut T,
     options: &[(T, Symbol, &str)],
     width: f32,
-) -> bool {
+) -> Option<Rect> {
     let p = &look.p;
-    let height = 36.0;
+    let height = DOCK_HEIGHT;
     let (rect, bar_resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let segment_id = |i| bar_resp.id.with(("dock_seg", i));
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let pointer_in_zone = pointer_pos.is_some_and(|pt| rect.expand2(vec2(20.0, 10.0)).contains(pt));
+    let focused = ui.input(|i| i.focused) && ui.memory(|mem| (0..options.len()).any(|i| mem.has_focus(segment_id(i))));
+    let reveal_t = ui.ctx().animate_bool_with_time_and_easing(
+        bar_resp.id.with("reveal"),
+        pointer_in_zone || focused,
+        ui.style().animation_time,
+        theme::ease,
+    );
+    let collapsed_width = 116.0_f32.min(rect.width());
+    let expanded = (reveal_t > 0.01).then(|| {
+        let w = egui::lerp(collapsed_width..=rect.width(), reveal_t);
+        let h = egui::lerp(28.0..=height, reveal_t);
+        Rect::from_center_size(rect.center(), vec2(w, h))
+    });
+
     let enabled = ui.is_enabled();
     let n = options.len().max(1) as f32;
     let seg_w = rect.width() / n;
@@ -829,13 +971,16 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
     let inner_px = look.m.radius_inner.saturating_sub(2).max(4);
     let inner_r = CornerRadius::same(inner_px);
 
-    let mut changed = false;
+    let painter = ui.painter().clone();
+    let clip = ui.clip_rect();
+    // Keep all segments reachable by keyboard and UIA, and clip pointer input to the painted dock.
+    ui.set_clip_rect(clip.intersect(expanded.unwrap_or(Rect::NOTHING)));
     let mut selected_idx = 0;
     let mut responses = Vec::with_capacity(options.len());
     for (i, (opt, _, label)) in options.iter().enumerate() {
         let seg =
             Rect::from_min_size(pos2(rect.left() + seg_w * i as f32, rect.top()), vec2(seg_w, height)).shrink(2.0);
-        let response = ui.interact(seg, bar_resp.id.with(("dock_seg", i)), Sense::click());
+        let response = ui.interact(seg, segment_id(i), Sense::click());
         let selected = *value == *opt;
         if selected {
             selected_idx = i;
@@ -843,33 +988,26 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
         if response.clicked() && enabled && !selected {
             *value = *opt;
             selected_idx = i;
-            changed = true;
         }
         let label_owned = (*label).to_string();
         response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, &label_owned));
         responses.push(response);
     }
 
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let hover_zone = rect.expand2(vec2(20.0, 10.0));
-    let pointer_in_zone = pointer_pos.is_some_and(|pt| hover_zone.contains(pt));
-    let any_active = pointer_in_zone || responses.iter().any(|r| r.has_focus() || r.hovered());
-    let reveal_t = ui.ctx().animate_bool_with_time_and_easing(
-        bar_resp.id.with("reveal"),
-        any_active,
-        ui.style().animation_time,
-        theme::ease,
-    );
+    if focused != responses.iter().any(Response::has_focus) {
+        ui.ctx().request_repaint();
+    }
 
+    let mut visible = expanded.unwrap_or(Rect::NOTHING);
     if reveal_t < 0.99
         && let Some(&(_, active_sym, active_label)) = options.get(selected_idx).or_else(|| options.first())
     {
         let collapsed_alpha = (1.0 - reveal_t).clamp(0.0, 1.0);
-        let painter = ui.painter();
         let text_color = (if enabled { p.text } else { p.text_muted }).gamma_multiply(collapsed_alpha);
         let galley = painter.layout_no_wrap(active_label.to_string(), semibold(12.5), text_color);
         let pill_w = (116.0_f32).max(galley.size().x + 42.0).min(rect.width());
         let trigger = Rect::from_center_size(rect.center(), vec2(pill_w, 28.0));
+        visible = visible.union(trigger);
         let trigger_r = CornerRadius::same(14);
         if !p.high_contrast {
             let shadow =
@@ -893,18 +1031,13 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
         let content_w = 14.0 + 6.0 + galley.size().x;
         let left_x = (trigger.center().x - content_w * 0.5).round();
         let sym_rect = Rect::from_center_size(pos2(left_x + 7.0, trigger.center().y), Vec2::splat(14.0));
-        paint_symbol(painter, sym_rect, active_sym, text_color);
+        paint_symbol(&painter, sym_rect, active_sym, text_color);
         painter.galley(pos2(left_x + 20.0, (trigger.center().y - galley.size().y * 0.5).round()), galley, text_color);
     }
 
-    if reveal_t > 0.01 {
+    if let Some(dock_rect) = expanded {
         let alpha = reveal_t.clamp(0.0, 1.0);
-        let collapsed_w = 116.0_f32.min(rect.width());
-        let dock_w = egui::lerp(collapsed_w..=rect.width(), reveal_t).round();
-        let dock_h = egui::lerp(28.0..=height, reveal_t).round();
-        let dock_rect = Rect::from_center_size(rect.center(), vec2(dock_w, dock_h));
 
-        let painter = ui.painter();
         if !p.high_contrast {
             let shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: p.shadow.gamma_multiply(alpha) };
             painter.add(shadow.as_shape(dock_rect, outer_r));
@@ -919,7 +1052,7 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
             );
         }
 
-        let dock_painter = painter.with_clip_rect(dock_rect.expand2(vec2(4.0, 8.0)));
+        let dock_painter = ui.painter();
         let anim_idx = ui.ctx().animate_value_with_time(
             bar_resp.id.with("dock_pill"),
             selected_idx as f32,
@@ -1008,13 +1141,15 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
                     StrokeKind::Inside,
                 );
             }
-            paint_symbol(&dock_painter, Rect::from_center_size(icon_center, Vec2::splat(icon_size)), *sym, color);
+            paint_symbol(dock_painter, Rect::from_center_size(icon_center, Vec2::splat(icon_size)), *sym, color);
             dock_painter.galley(text_pos, galley, color);
-            focus_ring(ui, seg, resp, p, inner_px);
+            focus_ring(ui, seg.shrink(2.0), resp, p, inner_px);
         }
     }
 
-    changed
+    ui.set_clip_rect(clip);
+    let visible = visible.intersect(clip);
+    visible.is_positive().then_some(visible)
 }
 
 /// Generic app tile used when no icon could be retrieved: a rounded square with
