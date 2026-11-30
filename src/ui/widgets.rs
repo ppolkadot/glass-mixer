@@ -11,23 +11,6 @@ use egui::{
     StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, epaint::PathShape, epaint::PathStroke, pos2, vec2,
 };
 
-/// Segoe Fluent Icons / Segoe MDL2 Assets code points (kept for font-glyph fallback).
-pub mod glyph {
-    pub const MUTE: char = '\u{E74F}';
-    pub const VOL0: char = '\u{E992}';
-    pub const VOL1: char = '\u{E993}';
-    pub const VOL2: char = '\u{E994}';
-    pub const VOL3: char = '\u{E995}';
-    pub const MIC: char = '\u{E720}';
-    pub const MIC_OFF: char = '\u{EC54}';
-    pub const REFRESH: char = '\u{E72C}';
-    pub const BACK: char = '\u{E72B}';
-    pub const SPEAKER: char = '\u{E7F5}';
-    pub const WARNING: char = '\u{E7BA}';
-    pub const CHECK: char = '\u{E73E}';
-    pub const SOLO: char = '\u{E7F6}';
-}
-
 /// Procedural SF-Symbol-proportioned vector icons drawn directly via `Painter`
 /// so optical anchors, stroke weights, and caps stay consistent across DPIs
 /// and never shift or depend on system icon fonts.
@@ -707,7 +690,7 @@ pub fn toggle_row(ui: &mut Ui, look: &Look, on: &mut bool, label: &str, descript
     let press_t = ui.ctx().animate_bool_with_time_and_easing(
         response.id.with("press"),
         enabled && (response.is_pointer_button_down_on() || response.hovered()),
-        0.12,
+        ui.style().animation_time,
         theme::ease,
     );
     let in_flight = 4.0 * t * (1.0 - t);
@@ -826,9 +809,8 @@ pub fn segmented<T: PartialEq + Copy>(
     changed
 }
 
-/// Hover-revealed top dock menu bar with macOS Dock icon magnification and
-/// `Salted Flutters Polaris Semibold` labels. Returns `true` when the active
-/// selection changed.
+/// Hover-revealed top dock menu bar with icon magnification. Returns `true`
+/// when the active selection changed.
 pub fn top_dock_menu<T: PartialEq + Copy>(
     ui: &mut Ui,
     look: &Look,
@@ -988,7 +970,8 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
             } else {
                 0.0
             };
-            let mag = ui.ctx().animate_value_with_time(bar_resp.id.with(("mag", i)), target_mag, 0.12);
+            let mag =
+                ui.ctx().animate_value_with_time(bar_resp.id.with(("mag", i)), target_mag, ui.style().animation_time);
 
             if !selected && resp.hovered() {
                 dock_painter.rect_filled(seg, inner_r, p.surface_hover.gamma_multiply(alpha));
