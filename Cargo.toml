@@ -11,7 +11,7 @@ publish = false
 unsafe_op_in_unsafe_fn = "deny"
 
 [dependencies]
-eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu_no_default_features"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu_no_default_features"] }
 # The wgpu renderer is only the fallback for machines where OpenGL fails, and it
 # runs on Direct3D 12 or Vulkan only (see main.rs), so only those backends are
 # compiled. wgpu's default features add OpenGL ES, WebGPU and Metal.
