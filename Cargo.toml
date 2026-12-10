@@ -16,7 +16,7 @@ eframe = { version = "0.36", default-features = false, features = ["accesskit", 
 # runs on Direct3D 12 or Vulkan only (see main.rs), so only those backends are
 # compiled. wgpu's default features add OpenGL ES, WebGPU and Metal.
 wgpu = { version = "30", default-features = false, features = ["dx12", "vulkan", "wgsl", "std", "parking_lot"] }
-egui = "0.36"
+egui = "0.38"
 raw-window-handle = "0.6"
 # The default `libappindicator` feature pulls GTK 0.18 on Linux, which locks
 # glib 0.18.5 (RUSTSEC-2024-0429). Glass Mixer is Windows-only, so keep the
