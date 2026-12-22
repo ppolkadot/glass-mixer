@@ -172,7 +172,13 @@ impl Engine {
                     None => journal.borrow_mut().remove_instance(&s.device_id, &s.instance_id),
                 };
                 if let Err(e) = result {
-                    log::warn!("couldn't update reduction journal: {e}");
+                    if journal.borrow_mut().take_blocked_notice() {
+                        log::warn!("couldn't update reduction journal: {e}");
+                        shared.push_notice(
+                            crate::audio::NoticeLevel::Warning,
+                            "An automatic volume change was skipped because its restore could not be saved.",
+                        );
+                    }
                     false
                 } else {
                     true

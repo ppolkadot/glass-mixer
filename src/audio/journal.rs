@@ -24,6 +24,8 @@ struct Record {
 pub(super) struct Journal {
     path: Option<PathBuf>,
     records: Vec<Record>,
+    unavailable: bool,
+    blocked_notice_sent: bool,
     #[cfg(test)]
     writes: usize,
 }
@@ -46,44 +48,59 @@ impl Journal {
     }
     pub(super) fn load(dir: Option<PathBuf>) -> Self {
         let path = dir.map(|dir| dir.join("pending-restores.json"));
-        let records: Vec<Record> = path
-            .as_ref()
-            .and_then(|p| {
+        let loaded =
+            path.as_deref().ok_or_else(|| io::Error::other("No recovery storage directory")).and_then(|path| {
+                let file = match fs::File::open(path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(e),
+                };
                 let mut bytes = Vec::new();
-                fs::File::open(p).ok()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+                file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > MAX_BYTES {
-                    return None;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Recovery journal exceeds the size limit"));
                 }
-                serde_json::from_slice(&bytes).ok()
-            })
-            .unwrap_or_default();
-        let valid_level = |v: Level| v.volume.is_finite() && (0.0..=1.0).contains(&v.volume);
-        let records = records
-            .into_iter()
-            .filter(|r| {
-                !r.device.is_empty()
-                    && !r.session.is_empty()
-                    && !r.instance.is_empty()
-                    && valid_level(r.base)
-                    && !r.expected.is_empty()
-                    && r.expected.len() <= 3
-                    && r.expected.iter().copied().all(valid_level)
-            })
-            .rev()
-            .take(LIMIT)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        Self {
-            path,
-            records,
-            #[cfg(test)]
-            writes: 0,
+                let records: Vec<Record> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                let valid = |v: Level| v.volume.is_finite() && (0.0..=1.0).contains(&v.volume);
+                let mut identities = std::collections::HashSet::new();
+                if records.len() > LIMIT
+                    || records.iter().any(|r| {
+                        r.device.is_empty()
+                            || r.session.is_empty()
+                            || r.instance.is_empty()
+                            || !identities.insert((r.device.as_str(), r.instance.as_str()))
+                            || !valid(r.base)
+                            || r.expected.is_empty()
+                            || r.expected.len() > 3
+                            || !r.expected.iter().copied().all(valid)
+                    })
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Recovery journal contains invalid records",
+                    ));
+                }
+                Ok(records)
+            });
+        match loaded {
+            Ok(records) => Self { path, records, ..Self::default() },
+            Err(e) => {
+                // Keep the original at its known path, including across restarts.
+                // Starting with an empty journal would overwrite evidence and owed restores.
+                log::warn!("automatic volume reduction unavailable: {e}");
+                Self { path, unavailable: true, ..Self::default() }
+            }
         }
     }
 
+    pub(super) fn take_blocked_notice(&mut self) -> bool {
+        !std::mem::replace(&mut self.blocked_notice_sent, true)
+    }
+
     fn replace(&mut self, records: Vec<Record>) -> io::Result<()> {
+        if self.unavailable {
+            return Err(io::Error::other("The recovery journal is unavailable"));
+        }
         if records == self.records {
             return Ok(());
         }
@@ -133,9 +150,8 @@ impl Journal {
         if let Some(index) = records.iter().position(|r| r.instance == instance && r.device == device) {
             records[index] = record;
         } else {
-            if records.len() == LIMIT {
-                log::warn!("pending restore limit reached; discarding the oldest record");
-                records.remove(0);
+            if records.len() >= LIMIT {
+                return Err(io::Error::new(io::ErrorKind::StorageFull, "All recovery slots are occupied"));
             }
             records.push(record);
         }
@@ -161,25 +177,28 @@ impl Journal {
         if matching.is_empty() {
             return Ok(Recovery::None);
         }
-        let exact = matching.iter().find(|r| r.instance == instance).copied();
-        if exact.is_none() && matching.iter().any(|r| live(&r.instance)) {
-            return Ok(Recovery::None);
-        }
-        let base = matching[0].base;
-        if matching.iter().any(|r| !r.base.matches(base)) {
-            let mut records = self.records.clone();
-            records.retain(|r| r.device != device || r.session != session);
-            self.replace(records)?;
-            log::warn!("skipping pending restore for a session with conflicting saved levels");
-            return Ok(Recovery::Conflict);
-        }
-        let Some(record) =
-            exact.or_else(|| matching.iter().find(|r| r.expected.iter().any(|level| level.matches(current))).copied())
-        else {
-            let mut records = self.records.clone();
-            records.retain(|r| r.device != device || r.session != session);
-            self.replace(records)?;
-            return Ok(Recovery::Changed);
+        let record = if let Some(exact) = matching.iter().find(|r| r.instance == instance).copied() {
+            exact
+        } else {
+            if matching.iter().any(|r| live(&r.instance)) {
+                return Ok(Recovery::None);
+            }
+            let base = matching[0].base;
+            if matching.iter().any(|r| !r.base.matches(base)) {
+                // An ambiguous relaunch is not proof the exact instances will never return.
+                return Ok(Recovery::Conflict);
+            }
+            let mut eligible =
+                matching.iter().filter(|r| r.expected.iter().any(|level| level.matches(current))).copied();
+            let Some(record) = eligible.next() else {
+                // This new instance changed its level; that says nothing about
+                // the unresolved restores for the older instances.
+                return Ok(Recovery::Changed);
+            };
+            if eligible.next().is_some() {
+                return Ok(Recovery::Conflict);
+            }
+            record
         };
         if record.expected.iter().any(|level| level.matches(current)) {
             Ok(Recovery::Restore(record.instance.clone(), record.base))
@@ -220,12 +239,12 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_bases_are_dropped_without_restoring() {
+    fn conflicting_bases_are_preserved_without_guessing() {
         let mut journal = Journal::default();
         journal.prepare("d", "s", "a", level(1.0), level(1.0), level(0.5)).unwrap();
         journal.prepare("d", "s", "b", level(0.8), level(0.8), level(0.4)).unwrap();
         assert_eq!(journal.recovery("d", "s", "new", level(0.5), |_| false).unwrap(), Recovery::Conflict);
-        assert!(journal.records.is_empty());
+        assert_eq!(journal.records.len(), 2);
     }
 
     #[test]
@@ -242,7 +261,9 @@ mod tests {
         assert!(!journal.has_key("d", "s"));
         journal.prepare("d", "s", "old", base, base, level(0.4)).unwrap();
         assert_eq!(journal.recovery("d", "s", "new", level(0.6), |_| false).unwrap(), Recovery::Changed);
-        assert!(!journal.has_key("d", "s"), "a changed level belongs to the user");
+        assert!(journal.has_key("d", "s"), "a changed relaunch cannot retire an older record");
+        assert_eq!(journal.recovery("d", "s", "old", level(0.6), |_| true).unwrap(), Recovery::Changed);
+        assert!(!journal.has_key("d", "s"), "an exact instance changed by the user can be retired");
     }
 
     #[test]
@@ -268,13 +289,107 @@ mod tests {
         assert_eq!(journal.records[0].instance, "b");
     }
 
+    fn fixture_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "glass-mixer-journal-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ))
+    }
+
     #[test]
-    fn journal_evicts_oldest_at_limit() {
-        let mut journal = Journal::default();
-        for i in 0..=LIMIT {
+    fn full_journal_keeps_each_owed_restore_after_reload() {
+        let dir = fixture_dir("full");
+        let mut journal = Journal::load(Some(dir.clone()));
+        for i in 0..LIMIT {
             journal.prepare("d", &i.to_string(), &i.to_string(), level(1.0), level(1.0), level(0.5)).unwrap();
         }
-        assert_eq!(journal.records.len(), LIMIT);
-        assert_eq!(journal.records[0].instance, "1");
+        let path = dir.join("pending-restores.json");
+        let prior = fs::read(&path).unwrap();
+        assert!(journal.prepare("d", "extra", "extra", level(1.0), level(1.0), level(0.5)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        let mut reloaded = Journal::load(Some(dir.clone()));
+        assert_eq!(
+            reloaded.recovery("d", "0", "new", level(0.5), |_| false).unwrap(),
+            Recovery::Restore("0".into(), level(1.0))
+        );
+        reloaded.remove_instance("d", "0").unwrap();
+        reloaded.prepare("d", "extra", "extra", level(1.0), level(1.0), level(0.5)).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_instance_is_recovered_before_conflicting_base_fallback() {
+        let mut journal = Journal::default();
+        journal.prepare("d", "s", "a", level(1.0), level(1.0), level(0.5)).unwrap();
+        journal.prepare("d", "s", "b", level(0.8), level(0.8), level(0.4)).unwrap();
+        assert_eq!(
+            journal.recovery("d", "s", "b", level(0.4), |_| true).unwrap(),
+            Recovery::Restore("b".into(), level(0.8))
+        );
+        assert_eq!(journal.records.len(), 2);
+    }
+
+    #[test]
+    fn malformed_journal_is_preserved_and_blocks_new_reductions() {
+        let dir = fixture_dir("corrupt");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("pending-restores.json");
+        fs::write(&path, b"{broken").unwrap();
+        let mut journal = Journal::load(Some(dir.clone()));
+        assert!(journal.prepare("d", "s", "i", level(1.0), level(1.0), level(0.5)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{broken");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn failed_replacement_keeps_the_old_record_on_disk_and_in_memory() {
+        let dir = fixture_dir("write-failure");
+        let mut j = Journal::load(Some(dir.clone()));
+        j.prepare("d", "original", "a", level(1.0), level(1.0), level(0.5)).unwrap();
+        let path = dir.join("pending-restores.json");
+        let blocker = path.with_extension("json.tmp");
+        let prior = fs::read(&path).unwrap();
+        fs::create_dir(&blocker).unwrap();
+        assert!(j.prepare("d", "new", "b", level(1.0), level(1.0), level(0.4)).is_err());
+        assert!(!j.has_key("d", "new"));
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        assert_eq!(
+            Journal::load(Some(dir.clone())).recovery("d", "original", "a", level(0.5), |_| true).unwrap(),
+            Recovery::Restore("a".into(), level(1.0))
+        );
+        fs::remove_dir(blocker).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn unexpected_relaunch_cannot_discard_a_different_instances_restore() {
+        let mut j = Journal::default();
+        j.prepare("d", "s", "a", level(1.0), level(1.0), level(0.5)).unwrap();
+        j.prepare("d", "s", "b", level(1.0), level(1.0), level(0.4)).unwrap();
+        assert_eq!(j.recovery("d", "s", "replacement", level(0.3), |_| false).unwrap(), Recovery::Changed);
+        assert_eq!(j.recovery("d", "s", "a", level(0.5), |_| true).unwrap(), Recovery::Restore("a".into(), level(1.0)));
+        assert_eq!(j.recovery("d", "s", "b", level(0.4), |_| true).unwrap(), Recovery::Restore("b".into(), level(1.0)));
+    }
+
+    #[test]
+    fn duplicate_instance_records_are_not_loaded_or_overwritten() {
+        let dir = fixture_dir("duplicate");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("pending-restores.json");
+        let mut j = Journal::default();
+        j.prepare("d", "s", "i", level(1.0), level(1.0), level(0.5)).unwrap();
+        let mut conflicting = j.records[0].clone();
+        conflicting.base = level(0.8);
+        j.records.push(conflicting);
+        let bytes = serde_json::to_vec(&j.records).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut loaded = Journal::load(Some(dir.clone()));
+        assert!(loaded.prepare("d", "new", "new", level(1.0), level(1.0), level(0.5)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }
