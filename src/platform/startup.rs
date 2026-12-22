@@ -4,6 +4,7 @@
 //! `settings.json`, so it can't drift if the user changes it in Task Manager.
 
 use super::reg_string;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, REG_SZ, RRF_RT_REG_BINARY, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
@@ -20,6 +21,7 @@ pub enum LoginState {
     Enabled,
     /// Registered, but disabled in Task Manager's Startup apps page.
     BlockedByUser,
+    ApprovalUnknown,
 }
 
 fn command_line() -> Option<String> {
@@ -27,11 +29,24 @@ fn command_line() -> Option<String> {
     Some(format!("\"{}\" {MINIMIZED_ARG}", exe.display()))
 }
 
-pub fn state() -> LoginState {
-    if reg_string(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME).is_none() {
-        return LoginState::Disabled;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Approval {
+    Missing,
+    Allowed,
+    Blocked,
+    Unknown,
+}
+
+fn classify_approval(error: WIN32_ERROR, size: u32, first: u8) -> Approval {
+    match (error, size, first) {
+        (ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND, _, _) => Approval::Missing,
+        (ERROR_SUCCESS, 12, 2 | 6) => Approval::Allowed,
+        (ERROR_SUCCESS, 12, value) if value & 1 == 1 => Approval::Blocked,
+        _ => Approval::Unknown,
     }
-    // StartupApproved: first byte 0x02/0x06 = enabled, odd values = disabled. Missing = enabled.
+}
+
+fn startup_approval() -> Approval {
     let mut data = [0u8; 12];
     let mut size = data.len() as u32;
     let err = unsafe {
@@ -45,7 +60,32 @@ pub fn state() -> LoginState {
             Some(&mut size),
         )
     };
-    if err.is_ok() && size > 0 && data[0] & 1 == 1 { LoginState::BlockedByUser } else { LoginState::Enabled }
+    classify_approval(err, size, data[0])
+}
+
+pub fn state() -> LoginState {
+    if reg_string(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME).is_none() {
+        return LoginState::Disabled;
+    }
+    match startup_approval() {
+        Approval::Missing | Approval::Allowed => LoginState::Enabled,
+        Approval::Blocked => LoginState::BlockedByUser,
+        Approval::Unknown => LoginState::ApprovalUnknown,
+    }
+}
+
+fn write_run_command(command: &str) -> WIN32_ERROR {
+    let wide: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(RUN_KEY),
+            &HSTRING::from(VALUE_NAME),
+            REG_SZ.0,
+            Some(wide.as_ptr() as *const _),
+            (wide.len() * 2) as u32,
+        )
+    }
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
@@ -53,17 +93,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     let name = HSTRING::from(VALUE_NAME);
     if enabled {
         let cmd = command_line().ok_or("Couldn't determine the application path.")?;
-        let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
-        let err = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                &run_key,
-                &name,
-                REG_SZ.0,
-                Some(wide.as_ptr() as *const _),
-                (wide.len() * 2) as u32,
-            )
-        };
+        let err = write_run_command(&cmd);
         err.ok().map_err(|e| format!("Couldn't enable launch at login: {}", e.message()))?;
         // Clear a previous "disabled in Task Manager" flag, since the user explicitly opted in.
         let approved = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -80,7 +110,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
         log::info!("launch at login enabled: {cmd}");
     } else {
         let err = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &run_key, &name) };
-        if err.is_err() && state() != LoginState::Disabled {
+        if !matches!(err, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
             return Err(format!("Couldn't disable launch at login: {}", err.to_hresult().message()));
         }
         log::info!("launch at login disabled");
@@ -107,13 +137,24 @@ fn registered_exe(command: &str) -> Option<&std::path::Path> {
     if path.is_absolute() { Some(path) } else { None }
 }
 
-/// Repair a registered path only after the registered executable is gone.
+fn can_repair(original: &str, observed: Option<&str>, approval: Approval, missing_exe: bool) -> bool {
+    missing_exe && observed == Some(original) && matches!(approval, Approval::Missing | Approval::Allowed)
+}
+
+/// Repair only the Run path. Automatic repair never writes StartupApproved.
 pub fn repair_path_if_enabled() {
     let Some(current) = reg_string(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME) else { return };
-    if registered_exe(&current).is_some_and(|path| path.try_exists().is_ok_and(|exists| !exists)) {
-        let blocked = state() == LoginState::BlockedByUser;
-        if !blocked {
-            let _ = set_enabled(true);
+    let missing_exe = registered_exe(&current).is_some_and(|path| path.try_exists().is_ok_and(|exists| !exists));
+    if !missing_exe {
+        return;
+    }
+    let Some(replacement) = command_line() else { return };
+    let approval = startup_approval();
+    let observed = reg_string(HKEY_CURRENT_USER, RUN_KEY, VALUE_NAME);
+    if can_repair(&current, observed.as_deref(), approval, missing_exe) && replacement != current {
+        let result = write_run_command(&replacement);
+        if result.is_err() {
+            log::warn!("couldn't repair launch at login: {}", result.to_hresult().message());
         }
     }
 }
@@ -138,5 +179,32 @@ mod tests {
         assert_eq!(registered_exe(r"C:\Program Files\mixer.exe --minimized"), None);
         assert_eq!(registered_exe(r#""C:\Apps\mixer.exe"#), None);
         assert_eq!(registered_exe(""), None);
+    }
+    #[test]
+    fn repair_preserves_disabled_unknown_and_concurrently_changed_registrations() {
+        let stale = r#""C:\Gone\glass-mixer.exe" --minimized"#;
+        let current = r#""C:\New\glass-mixer.exe" --minimized"#;
+        for (observed, approval, gone, expected) in [
+            (Some(stale), Approval::Missing, true, true),
+            (Some(stale), Approval::Allowed, true, true),
+            (Some(stale), Approval::Blocked, true, false),
+            (Some(stale), Approval::Unknown, true, false),
+            (None, Approval::Allowed, true, false),
+            (Some(current), Approval::Allowed, true, false),
+            (Some(stale), Approval::Allowed, false, false),
+        ] {
+            assert_eq!(can_repair(stale, observed, approval, gone), expected);
+        }
+    }
+
+    #[test]
+    fn startup_approval_distinguishes_absence_from_denial_and_bad_data() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        assert_eq!(classify_approval(ERROR_FILE_NOT_FOUND, 0, 0), Approval::Missing);
+        assert_eq!(classify_approval(ERROR_ACCESS_DENIED, 12, 2), Approval::Unknown);
+        assert_eq!(classify_approval(ERROR_SUCCESS, 0, 2), Approval::Unknown);
+        assert_eq!(classify_approval(ERROR_SUCCESS, 12, 0), Approval::Unknown);
+        assert_eq!(classify_approval(ERROR_SUCCESS, 12, 3), Approval::Blocked);
+        assert_eq!(classify_approval(ERROR_SUCCESS, 12, 6), Approval::Allowed);
     }
 }

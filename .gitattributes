@@ -7,3 +7,5 @@
 *.manifest text eol=crlf
 # The font license must be redistributed byte for byte, so these are never converted.
 assets/fonts/** -text
+# Preserve the upstream Google Sans notice, including original line endings and spacing.
+assets/fonts/GoogleSans-OFL.txt whitespace=cr-at-eol,-blank-at-eol

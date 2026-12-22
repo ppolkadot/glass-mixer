@@ -359,5 +359,7 @@ included with each download (since version 0.4.0).
 The interface typeface is Salted Flutters Polaris by ppoolar (Regular and
 Semibold), embedded in the executable and used under its own license, which is
 in [`assets/fonts/LICENSE.txt`](assets/fonts/LICENSE.txt) and ships with each
-download as `fonts\LICENSE.txt`. Settings > Appearance > Typeface switches to
+download as `fonts\LICENSE.txt`. The bundled Google Sans fallback carries its
+[SIL Open Font License](assets/fonts/GoogleSans-OFL.txt) in the same folder.
+Settings > Appearance > Typeface switches to
 Windows' Segoe UI.

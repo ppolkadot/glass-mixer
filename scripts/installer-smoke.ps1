@@ -155,7 +155,7 @@ try {
     Write-Host 'Fresh install:'
     $install = Install-Variant (Join-Path $outDir 'smoke-1.exe') 'install-1.log'
     Check 'the installer exits with 0' ($install.ExitCode -eq 0) "exit $($install.ExitCode)"
-    $files = @('glass-mixer.exe', 'README.md', 'LICENSE.txt', 'fonts\LICENSE.txt')
+    $files = @('glass-mixer.exe', 'README.md', 'LICENSE.txt', 'fonts\LICENSE.txt', 'fonts\GoogleSans-OFL.txt')
     $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $installDir $_)) })
     Check 'the application files are installed' ($missing.Count -eq 0) $(if ($missing) { "missing: $($missing -join ', ')" } else { "$($files.Count) files" })
     $entry = Get-ItemProperty -LiteralPath "$uninstallRoot\{$smokeAppId}_is1" -ErrorAction SilentlyContinue

@@ -199,6 +199,7 @@ fn behavior(ui: &mut Ui, cx: &mut SettingsCtx) {
     let mut login = *cx.login != LoginState::Disabled;
     let desc = match *cx.login {
         LoginState::BlockedByUser => "Disabled in Task Manager. Turn off and on again to re-enable.",
+        LoginState::ApprovalUnknown => "Windows startup approval could not be read. Glass Mixer leaves it unchanged.",
         _ => "Start in the tray when you sign in to Windows",
     };
     if toggle_row(ui, &look, &mut login, "Launch at login", Some(desc)).changed() {

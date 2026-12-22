@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Produces, in .\dist:
-    glass-mixer-<version>-portable.zip   always (executable, README, LICENSE, THIRD-PARTY-NOTICES.txt, fonts\LICENSE.txt)
+    glass-mixer-<version>-portable.zip   always (executable, README, LICENSE, THIRD-PARTY-NOTICES.txt, font licenses)
     glass-mixer-<version>-setup.exe      when Inno Setup 6 (ISCC.exe) is installed
     glass-mixer-<version>-SHA256SUMS.txt checksums of the above, in sha256sum format
 
@@ -78,7 +78,7 @@ New-Item -ItemType Directory -Force $staging | Out-Null
 Copy-Item target\release\glass-mixer.exe, README.md, LICENSE, $notices $staging
 # The Polaris font is embedded in the exe; its license must travel with it, unmodified, as LICENSE.txt.
 New-Item -ItemType Directory -Force (Join-Path $staging 'fonts') | Out-Null
-Copy-Item assets\fonts\LICENSE.txt (Join-Path $staging 'fonts')
+Copy-Item assets\fonts\LICENSE.txt, assets\fonts\GoogleSans-OFL.txt (Join-Path $staging 'fonts')
 $zip = Join-Path dist "glass-mixer-$version-portable.zip"
 Remove-Item $zip -Force -ErrorAction SilentlyContinue
 # Not Compress-Archive: Windows PowerShell 5.1 writes backslashes in entry names, which other tools mishandle.

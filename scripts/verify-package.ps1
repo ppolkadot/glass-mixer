@@ -5,10 +5,10 @@
 .DESCRIPTION
   Checks the portable ZIP (always) and the installer (when it was built):
     - the ZIP holds exactly glass-mixer.exe, README.md, LICENSE, THIRD-PARTY-NOTICES.txt
-      and fonts\LICENSE.txt, with no extra files
+      and both font notices, with no extra files
     - the executable is a 64-bit Windows program of a sane size whose file and product
       version match Cargo.toml, and it embeds the Polaris font's required metadata line
-    - LICENSE, README.md and fonts\LICENSE.txt are byte-for-byte what the repository has
+    - LICENSE, README.md and both font notices are byte-for-byte what the repository has
       (the font license must be redistributed unmodified)
     - THIRD-PARTY-NOTICES.txt is present and lists the compiled-in components
     - the installer's file version matches
@@ -61,7 +61,7 @@ if (-not (Test-Path -LiteralPath $zip)) {
     $extract = Join-Path ([IO.Path]::GetTempPath()) ("glass-mixer-verify-" + [guid]::NewGuid().ToString('N'))
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $extract)
-        $expected = @('glass-mixer.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'fonts/LICENSE.txt')
+        $expected = @('glass-mixer.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'fonts/LICENSE.txt', 'fonts/GoogleSans-OFL.txt')
         $actual = @(Get-ChildItem -LiteralPath $extract -Recurse -File | ForEach-Object {
             $_.FullName.Substring($extract.Length + 1).Replace('\', '/')
         })
@@ -85,7 +85,7 @@ if (-not (Test-Path -LiteralPath $zip)) {
             Check-Signature $exe 'glass-mixer.exe'
         }
 
-        foreach ($pair in @(@('LICENSE', 'LICENSE'), @('README.md', 'README.md'), @('fonts\LICENSE.txt', 'assets\fonts\LICENSE.txt'))) {
+        foreach ($pair in @(@('LICENSE', 'LICENSE'), @('README.md', 'README.md'), @('fonts\LICENSE.txt', 'assets\fonts\LICENSE.txt'), @('fonts\GoogleSans-OFL.txt', 'assets\fonts\GoogleSans-OFL.txt'))) {
             $packed = Join-Path $extract $pair[0]
             $source = Join-Path $root $pair[1]
             if ((Test-Path -LiteralPath $packed) -and ((Hash $packed) -ne (Hash $source))) {
