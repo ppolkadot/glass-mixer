@@ -13,7 +13,7 @@ what is checked by hand, and what code signing needs.
 | Portable ZIP, installer, SHA-256 checksums | `scripts/package.ps1` |
 | Package verification (exact contents, version, 64-bit, the embedded font notice, byte-exact licenses, signature state, checksums) | `scripts/verify-package.ps1`, run by `package.ps1` and `release.yml` |
 | Release notes from the changelog | `scripts/release-notes.ps1` |
-| Everything above, from a clean checkout, ending in a **draft** GitHub release | `release.yml`, on a pushed `v*` tag |
+| Locked checks, dependency audit, minimum Rust check, unsigned packages, and a verified **draft** | `release.yml`, on a matching version tag pushed from main |
 | Installer install, upgrade-over-a-running-copy and uninstall, with the real installation proven untouched | `scripts/installer-smoke.ps1` (by hand: it needs a desktop session) |
 
 Nothing is published automatically: `release.yml` leaves a draft for you to review.
@@ -39,22 +39,29 @@ Nothing is published automatically: `release.yml` leaves a draft for you to revi
 4. **Write the release record** in `docs/releases/<version>.md` (sizes, checksums,
    verification). The checksums of the published files are the ones from the release.
 5. **Tag and push:** `git tag v<version>` then `git push origin v<version>`. `release.yml`
-   repeats the checks from a clean checkout, builds, signs when configured, verifies, uploads
-   the packages as workflow artifacts and creates a **draft** release.
+   checks that the tag matches the version and points to a commit on main. It builds unsigned, verifies
+   the packages and their manifest, checks the remote tag again, and creates a **draft** release.
 6. **Review the draft**, compare its checksums with `SHA256SUMS.txt`, and publish it from
    the GitHub Releases page.
 
-To rehearse without a tag, run the Release workflow by hand from the Actions tab: it
-builds and uploads the packages but creates no release.
+Run the Release workflow by hand from an updated ref to rehearse. Manual runs accept
+an Unreleased section and upload unsigned artifacts and a SHA-256 build manifest.
+They cannot create a draft, including when run against an updated tag. An older
+tag still runs the workflow it contains: rehearse from a branch with this fix, not
+an old tag. Keep repository-level certificates and passwords unconfigured.
+
+The manifest identifies the checked-out commit, run, attempt, version, and hashes
+of the executable, installer, ZIP and checksum file. Before publishing a draft,
+verify its downloads against the manifest and confirm the tag still identifies the
+same commit. Hosted Windows packaging is not a substitute for attended validation.
 
 ## Code signing
 
 The project's intended signing route is SignPath Foundation's free program, described
 in [CODE_SIGNING_POLICY.md](../CODE_SIGNING_POLICY.md) (application pending). SignPath
 signs from its own GitHub Action with manual approval of each release request, which
-is not what `release.yml` does today: the certificate settings below are a stand-in
-for any certificate you hold, and `release.yml` will need a SignPath step in place of
-them once the application is approved. Keep the policy in step with whatever is live.
+is not enabled here. The GitHub workflow is always unsigned. A future signing job
+needs a separate approval boundary before accessing credentials or a signing service.
 
 Without a certificate, releases are **unsigned**, and the release notes say so: Windows
 SmartScreen may warn the first time a download is run. A self-signed certificate does not
@@ -78,20 +85,11 @@ itself remove every warning.
 verifies both with `signtool verify /pa`, and `verify-package.ps1 -RequireSigned` fails if
 either is not validly signed. The checksums are written after signing.
 
-**In GitHub Actions**, `release.yml` signs when these exist and is unsigned when they do not:
-
-| Setting | Kind | Meaning |
-| --- | --- | --- |
-| `WINDOWS_SIGN_PFX_BASE64` | secret | The `.pfx` file, base64 encoded: `[Convert]::ToBase64String([IO.File]::ReadAllBytes('certificate.pfx'))` |
-| `WINDOWS_SIGN_PFX_PASSWORD` | secret | The `.pfx` password |
-| `WINDOWS_SIGN_TIMESTAMP_URL` | variable | The timestamp service URL |
-
-The workflow imports the certificate into the runner's user store, signs and verifies, and
-removes it at the end. Keep the certificate and its password out of the repository.
-
-**Status:** no code-signing certificate is available to this project, so the signing path
-has not been exercised end to end. The pieces that do run without one are tested (unsigned
-builds are reported as unsigned, and `-RequireSigned` rejects them).
+For future signing, sign the app first, package the exact signed app into the
+portable ZIP and installer, then sign the installer. Verify the installed binary
+and the portable binary against the signed input. Signed files have different
+SHA-256 hashes; regenerate the checksums only after checking the final packages.
+The GitHub workflow does not import certificates or read repository signing secrets.
 
 ## Windows versions
 

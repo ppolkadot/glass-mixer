@@ -1,12 +1,7 @@
 name: Release
 
-# Builds, tests, packages and verifies a release, then leaves it as a DRAFT GitHub
-# release for review. Nothing is published automatically.
-#
-# Start it by pushing a version tag that matches Cargo.toml:
-#   git tag v0.5.0 && git push origin v0.5.0
-# or run it by hand for a dry run, which builds and uploads the packages but creates
-# no release. Signing is optional; see docs/RELEASING.md.
+# Manual runs build unsigned rehearsal artifacts only. A verified version-tag push
+# may create a draft; publishing the draft is always a separate human action.
 on:
   push:
     tags: ['v*']
@@ -19,131 +14,210 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.notes.outputs.version }}
-    env:
-      GLASS_MIXER_SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate pushed tag and source
+        if: ${{ github.event_name == 'push' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REF_TYPE -ne 'tag') { throw 'Expected a version tag push.' }
+          $tag = git rev-parse --verify "$env:GITHUB_REF^{commit}"
+          if ($tag -cne $env:GITHUB_SHA) { throw 'Tag does not match the candidate commit.' }
+          git merge-base --is-ancestor $env:GITHUB_SHA refs/remotes/origin/main
+          ./scripts/check-version.ps1 -Tag $env:GITHUB_REF_NAME
+
+  audit:
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit
+      - name: Audit candidate lockfile
+        run: cargo audit --file Cargo.lock
+
+  msrv:
+    needs: source
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # master
+        with:
+          toolchain: "1.95"
+      - run: cargo check --locked --all-targets
+
+  build:
+    needs: [source, audit, msrv]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      manifest_sha256: ${{ steps.identity.outputs.manifest_sha256 }}
+      attempt: ${{ steps.identity.outputs.attempt }}
+    env:
+      GLASS_MIXER_SIGN_CERT_SHA1: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # master
         with:
           toolchain: "1.99.1"
           components: rustfmt, clippy
 
-      # The tag, Cargo.toml, Cargo.lock, the manifest, the installer and the changelog
-      # must all name the same version, and the changelog may have no Unreleased section.
       - name: Version consistency
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') { ./scripts/check-version.ps1 -Tag $env:GITHUB_REF_NAME } else { ./scripts/check-version.ps1 }
-      - name: Format
-        run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --locked
-
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            ./scripts/check-version.ps1 -AllowUnreleased
+          } else {
+            ./scripts/check-version.ps1 -Tag $env:GITHUB_REF_NAME
+          }
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
       - name: Inno Setup
-        shell: pwsh
-        run: |
-          choco install innosetup --version 6.7.1 -y
+        run: choco install innosetup --version 6.7.1 -y
 
-      - name: Check whether signing is configured
+      - name: Package unsigned and verify
         shell: pwsh
-        env:
-          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
-        run: |
-          "HAS_SIGNING=$([bool]$env:SIGN_PFX_BASE64)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Import the code-signing certificate
-        if: ${{ env.HAS_SIGNING == 'True' }}
-        shell: pwsh
-        env:
-          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
-          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
-          try {
-            $password = ConvertTo-SecureString $env:SIGN_PFX_PASSWORD -AsPlainText -Force
-            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
-          } finally {
-            Remove-Item $pfx -Force
-          }
-          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
-          if (-not $signtool) { throw 'signtool.exe was not found in the Windows SDK.' }
-          "GLASS_MIXER_SIGN_CERT_SHA1=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "GLASS_MIXER_SIGNTOOL=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      # Builds the release exe, the portable ZIP and the installer, signs them when a
-      # certificate was imported, then verifies them and writes SHA256SUMS.txt.
-      - name: Package and verify
-        shell: pwsh
-        run: ./scripts/package.ps1
-      - name: Require the installer (and the signature, when signing)
+          $env:GLASS_MIXER_SIGN_CERT_SHA1 = ''
+          ./scripts/package.ps1 -AllowUnreleased:($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
+          if ($LASTEXITCODE) { throw 'Packaging failed.' }
+          ./scripts/verify-package.ps1 -RequireInstaller
+      - name: Record candidate and artifact identity
+        id: identity
         shell: pwsh
         run: |
-          if ($env:SIGNED -eq 'true') { ./scripts/verify-package.ps1 -RequireInstaller -RequireSigned } else { ./scripts/verify-package.ps1 -RequireInstaller }
-      - name: Release notes
-        id: notes
-        shell: pwsh
-        run: |
+          $ErrorActionPreference = 'Stop'
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          if ($env:SIGNED -eq 'true') { ./scripts/release-notes.ps1 -Version $version -OutFile dist/release-notes.md -Signed } else { ./scripts/release-notes.ps1 -Version $version -OutFile dist/release-notes.md }
+          $exe = 'target/release/glass-mixer.exe'
+          $setup = "dist/glass-mixer-$version-setup.exe"
+          foreach ($file in @($exe, $setup)) {
+            if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne 'NotSigned') {
+              throw "Expected an unsigned file: $file"
+            }
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            ./scripts/release-notes.ps1 -Version $version -OutFile dist/release-notes.md
+            if ($LASTEXITCODE) { throw 'Release notes failed.' }
+          }
+          $paths = @($exe, $setup, "dist/glass-mixer-$version-portable.zip", "dist/glass-mixer-$version-SHA256SUMS.txt")
+          if ($env:GITHUB_EVENT_NAME -eq 'push') { $paths += 'dist/release-notes.md' }
+          $files = [ordered]@{}
+          foreach ($path in $paths) {
+            $files[(Split-Path -Leaf $path)] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          [ordered]@{
+            commit = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            version = $version
+            signed = $false
+            sha256 = $files
+          } | ConvertTo-Json | Set-Content -LiteralPath dist/build-manifest.json -Encoding utf8
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "attempt=$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_OUTPUT
+          "manifest_sha256=$((Get-FileHash -LiteralPath dist/build-manifest.json).Hash)" >> $env:GITHUB_OUTPUT
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: glass-mixer-${{ env.VERSION }}
+          name: glass-mixer-${{ steps.identity.outputs.version }}-${{ github.run_attempt }}
           path: |
-            dist/glass-mixer-${{ env.VERSION }}-portable.zip
-            dist/glass-mixer-${{ env.VERSION }}-setup.exe
-            dist/glass-mixer-${{ env.VERSION }}-SHA256SUMS.txt
+            target/release/glass-mixer.exe
+            dist/glass-mixer-${{ steps.identity.outputs.version }}-portable.zip
+            dist/glass-mixer-${{ steps.identity.outputs.version }}-setup.exe
+            dist/glass-mixer-${{ steps.identity.outputs.version }}-SHA256SUMS.txt
+            dist/build-manifest.json
             dist/release-notes.md
           if-no-files-found: error
           retention-days: 30
 
-      - name: Remove the certificate from the runner
-        if: ${{ always() && env.HAS_SIGNING == 'True' }}
-        shell: pwsh
-        run: |
-          if ($env:GLASS_MIXER_SIGN_CERT_SHA1) { Remove-Item "Cert:\CurrentUser\My\$env:GLASS_MIXER_SIGN_CERT_SHA1" -Force -ErrorAction SilentlyContinue }
-
-  # A draft: review it, then publish it from the GitHub Releases page.
   publish:
     needs: build
-    if: ${{ github.ref_type == 'tag' }}
+    if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: windows-latest
     timeout-minutes: 15
     permissions:
-      contents: write # creates the draft release
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.build.outputs.version }}
+      contents: write
+    concurrency:
+      group: release-draft-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: glass-mixer-${{ needs.build.outputs.version }}
-          path: dist
-      - name: Draft release
+          name: glass-mixer-${{ needs.build.outputs.version }}-${{ needs.build.outputs.attempt }}
+          path: candidate
+      - name: Verify candidate and create draft
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+          BUILD_ATTEMPT: ${{ needs.build.outputs.attempt }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dist = 'candidate/dist'
+          $manifestPath = "$dist/build-manifest.json"
+          if ((Get-FileHash -LiteralPath $manifestPath).Hash -cne $env:MANIFEST_SHA256) {
+            throw 'Build manifest digest differs from the build output.'
+          }
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+          $version = $env:VERSION
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $env:GITHUB_REF_NAME -cne "v$version" -or
+              $manifest.commit -cne $env:GITHUB_SHA -or $manifest.run_id -cne $env:GITHUB_RUN_ID -or
+              $manifest.run_attempt -cne $env:BUILD_ATTEMPT -or $manifest.version -cne $version -or
+              $manifest.signed -ne $false) { throw 'Build manifest does not describe this unsigned tag candidate.' }
+          $zip = "glass-mixer-$version-portable.zip"
+          $setup = "glass-mixer-$version-setup.exe"
+          $sums = "glass-mixer-$version-SHA256SUMS.txt"
+          foreach ($path in @("candidate/target/release/glass-mixer.exe", "$dist/$zip", "$dist/$setup", "$dist/$sums", "$dist/release-notes.md")) {
+            $actual = (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+            if ($actual -cne $manifest.sha256[(Split-Path -Leaf $path)]) { throw "Artifact hash mismatch: $path" }
+          }
+          $expectedSums = foreach ($file in @($zip, $setup)) { "$($manifest.sha256[$file]) *$file" }
+          $actualSums = Get-Content -LiteralPath "$dist/$sums"
+          if (Compare-Object ($expectedSums | Sort-Object) ($actualSums | Sort-Object) -CaseSensitive) {
+            throw 'Packaged checksum list does not match the manifest.'
+          }
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release view $env:GITHUB_REF_NAME *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "A release for $env:GITHUB_REF_NAME already exists; leaving it as it is."
+            Write-Host "A release for $env:GITHUB_REF_NAME already exists; leaving it untouched."
             exit 0
           }
-          gh release create $env:GITHUB_REF_NAME `
-            "dist/glass-mixer-$env:VERSION-portable.zip" `
-            "dist/glass-mixer-$env:VERSION-setup.exe" `
-            "dist/glass-mixer-$env:VERSION-SHA256SUMS.txt" `
-            --draft --title "Glass Mixer $env:VERSION" --notes-file dist/release-notes.md
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ref = gh api "repos/$env:GH_REPO/git/ref/tags/$env:GITHUB_REF_NAME" | ConvertFrom-Json
+          $object = $ref.object
+          for ($i = 0; $object.type -eq 'tag' -and $i -lt 8; $i++) {
+            $tag = gh api "repos/$env:GH_REPO/git/tags/$($object.sha)" | ConvertFrom-Json
+            $object = $tag.object
+          }
+          if ($object.type -ne 'commit' -or $object.sha -cne $env:GITHUB_SHA) {
+            throw 'The remote tag moved or no longer resolves to this build.'
+          }
+          gh release create $env:GITHUB_REF_NAME "$dist/$zip" "$dist/$setup" "$dist/$sums" $manifestPath `
+            --verify-tag --draft --title "Glass Mixer $version" --notes-file "$dist/release-notes.md"
