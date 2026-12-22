@@ -435,12 +435,15 @@ fn flush_save_if_due(
 
 impl MixerApp {
     fn toast(&mut self, level: NoticeLevel, text: String) {
-        self.notify(crate::audio::Notice { level, text, announce: false });
+        self.notify(crate::audio::Notice { level, text, announce: false, unconfirmed_control: None });
     }
 
     /// Shows a notice in the window, and in the tray while hidden.
     fn notify(&mut self, notice: crate::audio::Notice) {
-        let crate::audio::Notice { level, text, announce } = notice;
+        let crate::audio::Notice { level, text, announce, unconfirmed_control } = notice;
+        if let Some(control) = unconfirmed_control {
+            self.mixer.clear_unconfirmed_control(&control);
+        }
         if level != NoticeLevel::Info {
             self.recent_notices.push_back(crate::diagnostics::RecentNotice { level, text: text.clone() });
             while self.recent_notices.len() > crate::diagnostics::MAX_NOTICES {

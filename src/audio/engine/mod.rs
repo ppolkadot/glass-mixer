@@ -475,13 +475,34 @@ impl Engine {
             }
             Command::SetAppBalance { key, balance } => {
                 let (l, r) = channels_from_balance(*balance);
+                let confirmed = std::cell::Cell::new(0);
+                let skipped = std::cell::Cell::new(0);
                 self.for_app(key, "balance", |s| match &s.channels {
                     Some(ch) if unsafe { ch.GetChannelCount() }? == 2 => unsafe {
-                        ch.SetChannelVolume(0, l, ctx)?;
-                        ch.SetChannelVolume(1, r, ctx)
+                        ch.SetAllVolumes(&[l, r], ctx)?;
+                        let mut levels = [0.0; 2];
+                        ch.GetAllVolumes(&mut levels)?;
+                        if (levels[0] - l).abs() <= 0.001 && (levels[1] - r).abs() <= 0.001 {
+                            confirmed.set(confirmed.get() + 1);
+                            Ok(())
+                        } else {
+                            Err(windows::core::Error::new(
+                                windows::Win32::Foundation::E_FAIL,
+                                "Windows did not confirm the requested balance",
+                            ))
+                        }
                     },
-                    _ => Ok(()),
+                    _ => {
+                        skipped.set(skipped.get() + 1);
+                        Ok(())
+                    }
                 })?;
+                if confirmed.get() == 0 {
+                    return Err(ApplyError::Message("No active stereo stream could apply that balance.".into()));
+                }
+                if skipped.get() > 0 {
+                    shared.push_control_notice(NoticeLevel::Warning, "Balance changed for stereo streams only.", cmd);
+                }
                 self.mark_key_intervened(key);
             }
             Command::SetStreamVolume { id, volume } => {
@@ -500,7 +521,7 @@ impl Engine {
             }
             Command::SetAppOutput { key, device } => {
                 if let Some(warning) = self.route_app(key, device.as_deref())? {
-                    shared.push_notice(NoticeLevel::Warning, warning);
+                    shared.push_control_notice(NoticeLevel::Warning, warning, cmd);
                 }
                 return Ok(true);
             }
@@ -525,7 +546,8 @@ impl Engine {
                     .all_sessions()
                     .filter(|s| &s.key == key)
                     .filter_map(|s| unsafe { s.simple.GetMasterVolume() }.ok())
-                    .fold(0.0f32, f32::max);
+                    .reduce(f32::max)
+                    .ok_or_else(|| ApplyError::Message("Couldn't read the app's volume; it wasn't changed.".into()))?;
                 let volume = (current + delta).clamp(0.0, 1.0);
                 self.for_app(key, "volume", |s| unsafe { s.simple.SetMasterVolume(volume, ctx) })?;
                 self.mark_key_intervened(key);

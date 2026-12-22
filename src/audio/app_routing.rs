@@ -91,21 +91,39 @@ impl AppRouting {
         }
     }
 
-    /// Sets (or, with `None`, resets) the device the app owning `pid` uses.
-    pub fn set(&self, pid: u32, flow: Flow, device_id: Option<&str>) -> windows::core::Result<()> {
+    /// Set both roles and verify what Windows actually kept. On partial failure,
+    /// do not issue a compensating API write that might overwrite a newer choice.
+    pub fn set(
+        &self,
+        pid: u32,
+        flow: Flow,
+        device_id: Option<&str>,
+        live: impl Fn() -> bool,
+    ) -> windows::core::Result<()> {
         let device = device_id.map(|id| HSTRING::from(pack_device_id(id, flow)));
         // An HSTRING is passed as its handle; a null handle means "the default".
         let raw = device.as_ref().map_or(std::ptr::null_mut(), |h| unsafe { std::mem::transmute_copy(h) });
-        for role in [eMultimedia, eConsole] {
-            unsafe { self.0.SetPersistedDefaultAudioEndpoint(pid, data_flow(flow), role, raw).ok()? };
-        }
-        Ok(())
+        apply_roles(
+            device_id,
+            live,
+            |role| unsafe { self.0.SetPersistedDefaultAudioEndpoint(pid, data_flow(flow), role, raw).ok() },
+            |role| self.get_role(pid, flow, role),
+        )
     }
 
-    /// The device the app owning `pid` is set to use, or `None` for the default.
+    /// Return a preference only when the two Windows roles agree.
     pub fn get(&self, pid: u32, flow: Flow) -> windows::core::Result<Option<String>> {
+        let multimedia = self.get_role(pid, flow, eMultimedia)?;
+        let console = self.get_role(pid, flow, eConsole)?;
+        if multimedia != console {
+            return Err(route_error("Windows reports different devices for the app's audio roles"));
+        }
+        Ok(multimedia)
+    }
+
+    fn get_role(&self, pid: u32, flow: Flow, role: ERole) -> windows::core::Result<Option<String>> {
         let mut raw: *mut c_void = std::ptr::null_mut();
-        unsafe { self.0.GetPersistedDefaultAudioEndpoint(pid, data_flow(flow), eMultimedia, &mut raw).ok()? };
+        unsafe { self.0.GetPersistedDefaultAudioEndpoint(pid, data_flow(flow), role, &mut raw).ok()? };
         if raw.is_null() {
             return Ok(None);
         }
@@ -119,6 +137,52 @@ impl AppRouting {
     pub fn clear_all(&self) -> windows::core::Result<()> {
         unsafe { self.0.ClearAllPersistedApplicationDefaultEndpoints().ok() }
     }
+}
+
+fn route_error(message: &str) -> windows::core::Error {
+    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, message)
+}
+
+fn apply_roles(
+    wanted: Option<&str>,
+    live: impl Fn() -> bool,
+    mut write: impl FnMut(ERole) -> windows::core::Result<()>,
+    mut read: impl FnMut(ERole) -> windows::core::Result<Option<String>>,
+) -> windows::core::Result<()> {
+    let mut write_error = None;
+    for role in [eMultimedia, eConsole] {
+        if !live() {
+            return Err(route_error("The app's audio process ended during the change"));
+        }
+        if let Err(e) = write(role) {
+            write_error = Some(e);
+            break;
+        }
+    }
+    let mut verified = true;
+    let mut read_error = None;
+    for role in [eMultimedia, eConsole] {
+        if !live() {
+            return Err(route_error("The app's audio process ended before routing could be confirmed"));
+        }
+        match read(role) {
+            Ok(actual) => verified &= actual.as_deref() == wanted,
+            Err(e) if super::com::is_fatal(e.code()) => return Err(e),
+            Err(e) => {
+                read_error.get_or_insert(e);
+            }
+        }
+    }
+    if !live() {
+        return Err(route_error("The app's audio process ended before routing could be confirmed"));
+    }
+    if let Some(e) = write_error.or(read_error) {
+        return Err(e);
+    }
+    if !verified {
+        return Err(route_error("Windows did not confirm the requested device for both audio roles"));
+    }
+    Ok(())
 }
 
 fn data_flow(flow: Flow) -> EDataFlow {
@@ -169,5 +233,35 @@ mod tests {
         let get = std::mem::offset_of!(IAudioPolicyConfigFactory_Vtbl, GetPersistedDefaultAudioEndpoint);
         let clear = std::mem::offset_of!(IAudioPolicyConfigFactory_Vtbl, ClearAllPersistedApplicationDefaultEndpoints);
         assert_eq!((set / size, get / size, clear / size), (25, 26, 27));
+    }
+
+    #[test]
+    fn routing_checks_identity_between_role_writes_and_reads_back_both() {
+        use std::cell::Cell;
+        let writes = Cell::new(0);
+        let err = apply_roles(
+            Some(ID),
+            || writes.get() == 0,
+            |_| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+            |_| Ok(Some(ID.into())),
+        );
+        assert!(err.is_err());
+        assert_eq!(writes.get(), 1, "a replaced process must not receive the next role write");
+
+        let reads = Cell::new(0);
+        let err = apply_roles(
+            Some(ID),
+            || true,
+            |_| Ok(()),
+            |role| {
+                reads.set(reads.get() + 1);
+                Ok((role == eMultimedia).then(|| ID.into()))
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(reads.get(), 2, "a confirmed mismatch needs both readbacks");
     }
 }

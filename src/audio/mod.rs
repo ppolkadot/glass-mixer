@@ -159,6 +159,7 @@ pub struct Notice {
     /// The result of something the user just did (for example a shortcut), worth
     /// showing in the tray even as information while the window is hidden.
     pub announce: bool,
+    pub(crate) unconfirmed_control: Option<Command>,
 }
 
 /// Messages processed by the engine thread: UI commands plus notifications
@@ -216,15 +217,28 @@ impl Shared {
     }
 
     pub(crate) fn push_notice(&self, level: NoticeLevel, text: impl Into<String>) {
-        self.push(level, text.into(), false);
+        self.push(level, text.into(), false, None);
     }
 
     /// An information notice the tray shows while the window is hidden.
     pub(crate) fn push_announcement(&self, text: impl Into<String>) {
-        self.push(NoticeLevel::Info, text.into(), true);
+        self.push(NoticeLevel::Info, text.into(), true, None);
     }
 
-    fn push(&self, level: NoticeLevel, text: String, announce: bool) {
+    pub(crate) fn push_control_notice(&self, level: NoticeLevel, text: impl Into<String>, command: &Command) {
+        let control = match command {
+            Command::SetDeviceVolume { .. }
+            | Command::SetDeviceBalance { .. }
+            | Command::SetAppVolume { .. }
+            | Command::SetAppBalance { .. }
+            | Command::SetStreamVolume { .. }
+            | Command::SetAppOutput { .. } => Some(command.clone()),
+            _ => None,
+        };
+        self.push(level, text.into(), false, control);
+    }
+
+    fn push(&self, level: NoticeLevel, text: String, announce: bool, unconfirmed_control: Option<Command>) {
         match level {
             NoticeLevel::Error => log::error!("{text}"),
             NoticeLevel::Warning => log::warn!("{text}"),
@@ -232,10 +246,10 @@ impl Shared {
         }
         {
             let mut q = self.notices.lock();
-            if q.back().is_some_and(|n| n.text == text) {
+            if q.back().is_some_and(|n| n.text == text && n.unconfirmed_control == unconfirmed_control) {
                 return;
             }
-            q.push_back(Notice { level, text, announce });
+            q.push_back(Notice { level, text, announce, unconfirmed_control });
             while q.len() > 8 {
                 q.pop_front();
             }

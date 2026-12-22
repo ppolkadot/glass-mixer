@@ -54,6 +54,21 @@ pub fn open(pid: u32) -> Option<ProcessHandle> {
     }
 }
 
+/// Route writes use the strict check, not the best-effort session-retention check.
+pub fn open_verified(pid: u32, created: u64) -> Option<ProcessHandle> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }.ok()?;
+    let handle = ProcessHandle(raw);
+    (created_at(&handle) == Some(created) && handle.is_live()).then_some(handle)
+}
+
+impl ProcessHandle {
+    pub fn is_live(&self) -> bool {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        (unsafe { WaitForSingleObject(self.0, 0) }) == WAIT_TIMEOUT
+    }
+}
+
 /// Whether the process instance started at `created` (a FILETIME) still runs
 /// under `pid`. Answers `true` whenever Windows can't confirm the opposite (an
 /// elevated process denying access, or a process that exited with code 259), so

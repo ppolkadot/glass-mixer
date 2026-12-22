@@ -122,6 +122,27 @@ impl MixerState {
         self.overrides.insert(target, (value, Instant::now() + HOLD));
     }
 
+    pub fn clear_unconfirmed_control(&mut self, command: &Command) {
+        let (target, rejected) = match command {
+            Command::SetDeviceVolume { id, volume } => (Target::Volume(Ctl::Device(id.clone())), *volume),
+            Command::SetDeviceBalance { id, balance } => (Target::Balance(Ctl::Device(id.clone())), *balance),
+            Command::SetAppVolume { key, volume } => (Target::Volume(Ctl::App(key.clone())), *volume),
+            Command::SetAppBalance { key, balance } => (Target::Balance(Ctl::App(key.clone())), *balance),
+            Command::SetStreamVolume { id, volume } => (Target::Volume(Ctl::Stream(id.clone())), *volume),
+            Command::SetAppOutput { key, device } => {
+                if self.routing.get(key).is_some_and(|(pending, _)| pending == device) {
+                    self.routing.remove(key);
+                }
+                return;
+            }
+            _ => return,
+        };
+        // A queued failure for an older edit must not clear a newer choice.
+        if self.overrides.get(&target).is_some_and(|(pending, _)| *pending == rejected) {
+            self.overrides.remove(&target);
+        }
+    }
+
     fn expire(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.overrides.retain(|_, (_, until)| *until > now);
@@ -2244,5 +2265,21 @@ mod layout_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod control_failure_tests {
+    use super::*;
+
+    #[test]
+    fn failed_control_removes_matching_override_but_keeps_newer_distinct_value() {
+        let mut state = MixerState::default();
+        let target = Target::Volume(Ctl::Device("device".into()));
+        state.hold(target.clone(), 0.7);
+        state.clear_unconfirmed_control(&Command::SetDeviceVolume { id: "device".into(), volume: 0.5 });
+        assert_eq!(state.value(&target, 0.2), 0.7);
+        state.clear_unconfirmed_control(&Command::SetDeviceVolume { id: "device".into(), volume: 0.7 });
+        assert_eq!(state.value(&target, 0.2), 0.2);
     }
 }

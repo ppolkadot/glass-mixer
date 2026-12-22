@@ -47,6 +47,36 @@ fn device_name(device: &IMMDevice) -> Option<String> {
     }
 }
 
+fn write_stereo(
+    (left, right): (f32, f32),
+    read: impl Fn(u32) -> WinResult<f32>,
+    write: impl Fn(u32, f32) -> WinResult<()>,
+) -> WinResult<()> {
+    let before = (read(0)?, read(1)?);
+    write(0, left)?;
+    if let Err(error) = write(1, right) {
+        // These reads are a guard, not an atomic compare-and-set. If Windows
+        // rounded the value or either channel changed, leave both untouched.
+        if read(0).ok() == Some(left)
+            && read(1).ok() == Some(before.1)
+            && let Err(rollback) = write(0, before.0)
+        {
+            log::warn!("couldn't restore the first balance channel: {rollback}");
+        }
+        return Err(error);
+    }
+    let observed = (read(0)?, read(1)?);
+    // Endpoint drivers can quantize scalar values. A substantial mismatch is
+    // unconfirmed, not a reason to write over the observed levels again.
+    if (observed.0 - left).abs() > 0.01 || (observed.1 - right).abs() > 0.01 {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "Windows did not confirm both balance channels",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct Endpoint {
     pub(super) id: String,
     pub(super) name: String,
@@ -65,8 +95,12 @@ impl Endpoint {
             }
             let master = self.volume.GetMasterVolumeLevelScalar().context(what)?;
             let (l, r) = channels_from_balance(balance);
-            self.volume.SetChannelVolumeLevelScalar(0, master * l, &OWN_EVENT_CONTEXT).context(what)?;
-            self.volume.SetChannelVolumeLevelScalar(1, master * r, &OWN_EVENT_CONTEXT).context(what)?;
+            write_stereo(
+                (master * l, master * r),
+                |channel| self.volume.GetChannelVolumeLevelScalar(channel),
+                |channel, level| self.volume.SetChannelVolumeLevelScalar(channel, level, &OWN_EVENT_CONTEXT),
+            )
+            .context(what)?;
         }
         Ok(())
     }
@@ -107,6 +141,36 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         unsafe {
             let _ = self.volume.UnregisterControlChangeNotify(&self.callback);
+        }
+    }
+}
+
+#[cfg(test)]
+mod balance_tests {
+    use super::*;
+    use std::cell::Cell;
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+
+    #[test]
+    fn second_channel_failure_restores_only_uncontested_first_write() {
+        for external_change in [false, true] {
+            let state: [Cell<f32>; 2] = [Cell::new(0.7), Cell::new(0.6)];
+            let result = write_stereo(
+                (0.4, 0.8),
+                |channel| Ok(state[channel as usize].get()),
+                |channel, value| {
+                    if channel == 1 {
+                        if external_change {
+                            state[0].set(0.2);
+                        }
+                        return Err(windows::core::Error::from_hresult(E_ACCESSDENIED));
+                    }
+                    state[channel as usize].set(value);
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(state[0].get(), if external_change { 0.2 } else { 0.7 });
         }
     }
 }

@@ -50,18 +50,27 @@ impl Engine {
         let mut failed = 0;
         let mut first_error = None;
         for (pid, created) in processes {
-            match routing.set(pid, Flow::Output, device) {
+            self.routes.remove(&(pid, created));
+            let Some(handle) = created.and_then(|time| process::open_verified(pid, time)) else {
+                failed += 1;
+                continue;
+            };
+            match routing.set(pid, Flow::Output, device, || handle.is_live()) {
                 Ok(()) => {
                     set += 1;
                     let route = device.map_or(Route::SystemDefault, |id| Route::Device(id.to_owned()));
                     self.routes.insert((pid, created), route);
                 }
-                // A helper process may exit between listing and routing it.
-                Err(e) if created.is_none_or(|t| process::is_running(pid, t)) => {
+                Err(e) if crate::audio::com::is_fatal(e.code()) => {
+                    return Err(ApplyError::Windows(
+                        "Windows audio became unavailable; routing may be incomplete".into(),
+                        e,
+                    ));
+                }
+                Err(e) => {
                     failed += 1;
                     first_error.get_or_insert(e);
                 }
-                Err(_) => {}
             }
         }
         route_result(&name, set, failed, first_error)
@@ -136,14 +145,24 @@ fn route_result(
     failed: usize,
     first_error: Option<windows::core::Error>,
 ) -> Result<Option<String>, ApplyError> {
-    let Some(e) = first_error else { return Ok(None) };
-    let error = ApplyError::Windows(format!("Couldn't change the device of {name}"), e);
+    if set > 0 && failed == 0 {
+        return Ok(None);
+    }
+    let error = first_error.map_or_else(
+        || ApplyError::Message(format!("Couldn't change the device of {name}: no remaining target could be verified")),
+        |e| {
+            ApplyError::Windows(
+                format!("Couldn't confirm the device of {name}; some audio preferences may have changed"),
+                e,
+            )
+        },
+    );
     if set == 0 {
         return Err(error);
     }
     let text = error.to_string();
     Ok(Some(format!(
-        "{}. The device was changed for {set} of its {} processes.",
+        "{}. Confirmed the device preference for {set} of its {} processes.",
         text.trim_end_matches('.'),
         set + failed
     )))
@@ -159,8 +178,15 @@ mod tests {
         let denied = || Some(windows::core::Error::from_hresult(E_ACCESSDENIED));
         assert!(matches!(route_result("Music", 2, 0, None), Ok(None)));
         let warning = route_result("Music", 1, 1, denied()).unwrap().expect("a partial change warns");
-        assert!(warning.contains("Couldn't change the device of Music"), "{warning}");
-        assert!(warning.contains("changed for 1 of its 2 processes"), "{warning}");
+        assert!(warning.contains("Couldn't confirm the device of Music"), "{warning}");
+        assert!(warning.contains("device preference for 1 of its 2 processes"), "{warning}");
         assert!(matches!(route_result("Music", 0, 2, denied()), Err(ApplyError::Windows(..))));
+    }
+
+    #[test]
+    fn all_exited_targets_are_no_change_and_mixed_exits_warn() {
+        assert!(matches!(route_result("Music", 0, 3, None), Err(ApplyError::Message(_))));
+        let warning = route_result("Music", 1, 2, None).unwrap().unwrap();
+        assert!(warning.contains("1 of its 3 processes"), "{warning}");
     }
 }

@@ -341,9 +341,10 @@ impl Runner {
             return;
         }
         let Some(engine) = self.engine.as_mut() else {
-            self.shared.push_notice(
+            self.shared.push_control_notice(
                 NoticeLevel::Error,
                 "The Windows audio service isn't available, so the change wasn't applied.",
+                &cmd,
             );
             return;
         };
@@ -356,7 +357,12 @@ impl Runner {
                 // Re-read so the UI shows the real value, not the rejected one.
                 self.dirty.values = true;
                 self.dirty.sessions = true;
-                report_apply_error(&mut self.dirty, &self.shared, err);
+                if let ApplyError::Windows(_, e) = &err
+                    && is_fatal(e.code())
+                {
+                    self.dirty.rebuild = true;
+                }
+                self.shared.push_control_notice(NoticeLevel::Error, err.to_string(), &cmd);
             }
         }
     }
