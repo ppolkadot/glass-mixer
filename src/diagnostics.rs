@@ -153,9 +153,14 @@ fn redact_generic(text: &str) -> String {
             continue;
         }
         let bytes = rest.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-            let end = rest.find(|ch: char| ch == '"' || ch.is_whitespace() || ch == ')').unwrap_or(rest.len());
-            out.push_str("<path>");
+        let drive_path =
+            bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+        let profile_path = rest.strip_prefix("%USERPROFILE%").is_some_and(|suffix| suffix.starts_with(['\\', '/']));
+        if drive_path || profile_path || rest.starts_with(r"\\") || rest.starts_with("//") {
+            // Without a closing quote an error message offers no reliable path
+            // boundary. Drop the line suffix rather than leak folder or file names.
+            let end = rest.find(['"', '\n', '\r']).unwrap_or(rest.len());
+            out.push_str(if profile_path { "%USERPROFILE%" } else { "<path>" });
             at += end;
             continue;
         }
@@ -464,13 +469,30 @@ mod tests {
         let profile = r"C:\Users\Someone";
         assert_eq!(redact("zen browser and Zen", &names, Some(profile)), "<app> and <app>");
         assert_eq!(redact("FONES DE OUVIDO ok", &names, None), "<device> ok", "case-insensitive for ASCII");
-        assert_eq!(redact(r"C:\Users\Someone\AppData\x", &names, Some(profile)), r"%USERPROFILE%\AppData\x");
+        assert_eq!(redact(r"C:\Users\Someone\AppData\x", &names, Some(profile)), "%USERPROFILE%");
         assert_eq!(
             redact(r#"key=Exe("c:\\users\\someone\\zen\\zen.exe")"#, &names, Some(profile)),
             r#"key=Exe("<app>")"#,
             "the escaped form in the log is hidden as well"
         );
         assert_eq!(redact("nothing here", &names, Some(profile)), "nothing here");
+    }
+
+    #[test]
+    fn diagnostic_redaction_never_leaves_a_path_suffix() {
+        let profile = r"C:\Users\Local Person";
+        for path in [
+            r#"Device error at "C:\My Folder (Test)\Private Name\secret.exe""#,
+            r"Device error at C:\Users\Local Person\Private Name\secret.exe",
+            r"Device error at C:/Private Name/secret.exe",
+            r#"Device error at "\\server\Private Name\secret.exe""#,
+            r#"Device error at "c:\\users\\local person\\Private Name\\secret.exe""#,
+        ] {
+            let redacted = redact(path, &[], Some(profile));
+            for private in ["Local Person", "Private Name", "My Folder", "secret.exe", "server"] {
+                assert!(!redacted.contains(private), "{private} leaked in {redacted}");
+            }
+        }
     }
 
     #[test]

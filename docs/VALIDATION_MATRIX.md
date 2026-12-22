@@ -25,6 +25,31 @@ audio, one monitor at 100 % scaling.
 | Windows 10 (the installer's minimum is build 17763) | **Not tested** | Needs a Windows 10 machine. The per-app device interface has a separate ID before Windows 10 21H2; that variant has never run. |
 | Windows Server 2022 and the latest Server image (hosted CI) | **Automated** | Build, format, lint, unit tests. `ci.yml` runs both; Server images have no audio devices or interactive desktop, so nothing else runs there. |
 
+## Stability candidate: attended release checks
+
+The historical results above do not approve a new candidate. Use a disposable
+machine or user profile, test the exact unsigned installer and portable ZIP,
+and record the commit, artifact hashes, Windows build, device, and result.
+Do not use a workstation with an active Glass Mixer install.
+
+- [ ] Windows 10 (including one pre-21H2 build if claiming that routing support) and Windows 11:
+  clean install, upgrade, uninstall, portable launch, and matching application
+  binaries and font notices in both packages.
+- [ ] Upgrade a fresh install that opted into startup; keep a valid Run entry.
+  Repeat after turning it off in the app (Run entry absent), and after blocking it
+  in Task Manager (Run entry present). Neither upgrade should re-enable startup.
+- [ ] Route active multi-process audio across devices, then retry with an exiting
+  process. Check both Windows roles; verify the mixer displays failed or partial
+  results without leaving the attempted setting displayed as settled.
+- [ ] Exercise stereo endpoints and app sessions, USB/Bluetooth/HDMI disconnect
+  and reconnect, Windows audio service restart, and sleep/resume. Confirm solo
+  and ducking restore only levels still owned by Glass Mixer, not user edits.
+  Confirm the actual channel levels and mute values; a moving or silent meter
+  is not proof that the controls were applied.
+- [ ] Check high contrast, mixed DPI, keyboard traversal, Narrator, tray access,
+  and global shortcuts without relying on the mouse.
+- [ ] Inspect a shared diagnostics report using synthetic paths and names only.
+
 ## Audio hardware
 
 | Hardware | Status | Notes |

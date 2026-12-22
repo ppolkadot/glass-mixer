@@ -10,6 +10,22 @@
   On Windows 11, resting the pointer on the green control should show Snap Layouts.
   Resize borders, the shadow, rounded corners and Snap stay native.
 
+### Fixed
+
+- Startup path repair no longer changes Windows startup approval. Setup does not
+  preselect launch at login based on a previous install.
+- Automatic volume changes are skipped if their restore cannot be saved. A full or
+  damaged recovery journal no longer silently discards older records.
+- Audio routing reports when no process could be confirmed, and the mixer stops
+  showing a rejected slider or routing choice as pending.
+- Shared diagnostics hide the rest of a path even when folder names contain spaces.
+- The installer and portable ZIP include the license for the embedded Google Sans font.
+
+### Release process
+
+- Manual rehearsals only produce unsigned workflow artifacts. Version-tag pushes
+  must pass the candidate checks before the workflow can create a draft.
+
 ## 0.7.1 (2026-11-30)
 
 Package details and checksums are in [the release record](docs/releases/0.7.1.md).
