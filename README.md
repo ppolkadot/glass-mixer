@@ -6,7 +6,7 @@
 Windows tray app for controlling each app's volume, switching speakers and
 microphones, and sending an app to a different output.
 
-[Download for Windows](https://github.com/ppolkadot/glass-mixer/releases/latest) · [What's new](CHANGELOG.md) · [Report a problem](https://github.com/ppolkadot/glass-mixer/issues)
+[Download for Windows](https://github.com/ppolkadot/glass-mixer/releases/latest) · [What's new](https://github.com/ppolkadot/glass-mixer/blob/main/CHANGELOG.md) · [Report a problem](https://github.com/ppolkadot/glass-mixer/issues)
 
 [![Windows CI](https://github.com/ppolkadot/glass-mixer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ppolkadot/glass-mixer/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
@@ -17,8 +17,8 @@ microphones, and sending an app to a different output.
 - **Portable (.zip):** Extract the ZIP and open **glass-mixer.exe**. Settings still live in your Windows user folder.
 
 Both downloads are unsigned, so Windows SmartScreen may warn on first run.
-Check the download against its published SHA-256 checksum. The
-[signing policy](CODE_SIGNING_POLICY.md) explains the current signing status.
+Check the download against the release's **SHA256SUMS.txt** file. The
+[signing policy](https://github.com/ppolkadot/glass-mixer/blob/main/CODE_SIGNING_POLICY.md) explains the current signing status.
 
 1. Open Glass Mixer from the system tray. If you don't see it, check the tray overflow.
 2. Play audio in the app you want to control. In **Mixer**, use its slider or mute button.
@@ -56,7 +56,7 @@ follows Windows high-contrast, transparency, and animation preferences.
 Windows doesn't expose every sound as a separate app session. Per-app routing
 and default-device switching also depend on Windows interfaces that aren't
 available everywhere. If an app doesn't move to a new output, restart its
-playback. See the [validation matrix](docs/VALIDATION_MATRIX.md) for which
+playback. See the [validation matrix](https://github.com/ppolkadot/glass-mixer/blob/main/docs/VALIDATION_MATRIX.md) for which
 tests have been recorded. Physical audio devices and Narrator were not
 manually tested for 0.8.0.
 
@@ -80,8 +80,8 @@ cargo test --locked
 ```
 
 The executable is **target\release\glass-mixer.exe**. For packaging and manual
-checks, see [Releasing](docs/RELEASING.md), [Testing](docs/TESTING.md), and
-[Development scripts](scripts/README.md). See [Architecture](docs/ARCHITECTURE.md)
+checks, see [Releasing](https://github.com/ppolkadot/glass-mixer/blob/main/docs/RELEASING.md), [Testing](https://github.com/ppolkadot/glass-mixer/blob/main/docs/TESTING.md), and
+[Development scripts](https://github.com/ppolkadot/glass-mixer/blob/main/scripts/README.md). See [Architecture](https://github.com/ppolkadot/glass-mixer/blob/main/docs/ARCHITECTURE.md)
 for how the UI and audio engine fit together.
 
 Before opening a pull request, also run `cargo fmt --check` and
@@ -91,5 +91,5 @@ include the Windows version, affected device or app, and steps to reproduce it.
 ## License
 
 Glass Mixer is [MIT licensed](LICENSE). Downloads include third-party notices
-and the licenses for [Salted Flutters Polaris](assets/fonts/LICENSE.txt) and
-[Google Sans](assets/fonts/GoogleSans-OFL.txt).
+and the licenses for [Salted Flutters Polaris](https://github.com/ppolkadot/glass-mixer/blob/main/assets/fonts/LICENSE.txt) and
+[Google Sans](https://github.com/ppolkadot/glass-mixer/blob/main/assets/fonts/GoogleSans-OFL.txt).

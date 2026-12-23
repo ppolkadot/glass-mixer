@@ -7,8 +7,8 @@
 - The Windows title bar is gone. Close, minimize and zoom are now three coloured window
   controls at the top left, sharing the row with the view switcher when the window is wide
   enough. Drag the empty top area to move the window or double-click it to maximize.
-  On Windows 11, resting the pointer on the green control should show Snap Layouts.
-  Resize borders, the shadow, rounded corners and Snap stay native.
+  Resize borders, the shadow and rounded corners stay native. Snap Layouts
+  were not manually verified for this release.
 
 - Device pickers support arrow keys, Home/End, Enter and Escape. Opening a picker blocks volume changes behind it.
 - Volume sliders keep their value when grabbed off centre, and dragging stays with the original control.
