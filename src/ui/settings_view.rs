@@ -120,6 +120,15 @@ fn labeled(ui: &mut Ui, look: &Look, label: &str, control: impl FnOnce(&mut Ui))
     });
 }
 
+fn backdrop_selector(ui: &mut Ui, look: &Look, s: &mut Settings, status: GlassStatus, support: Support) {
+    let enabled = s.glass && support == Support::Full && matches!(status, GlassStatus::Active | GlassStatus::Rejected);
+    ui.add_enabled_ui(enabled, |ui| {
+        labeled(ui, look, "Backdrop", |ui| {
+            segmented(ui, look, &mut s.backdrop, &[(Backdrop::Acrylic, "Acrylic"), (Backdrop::Mica, "Mica")], 160.0);
+        });
+    });
+}
+
 fn appearance(ui: &mut Ui, cx: &mut SettingsCtx) {
     let look = *cx.look;
     let s = &mut *cx.settings;
@@ -133,11 +142,7 @@ fn appearance(ui: &mut Ui, cx: &mut SettingsCtx) {
         );
     });
     toggle_row(ui, &look, &mut s.glass, "Glass effect", Some(cx.glass.description()));
-    ui.add_enabled_ui(s.glass && cx.glass == GlassStatus::Active && cx.support == Support::Full, |ui| {
-        labeled(ui, &look, "Backdrop", |ui| {
-            segmented(ui, &look, &mut s.backdrop, &[(Backdrop::Acrylic, "Acrylic"), (Backdrop::Mica, "Mica")], 160.0);
-        });
-    });
+    backdrop_selector(ui, &look, s, cx.glass, cx.support);
     labeled(ui, &look, "Accent", |ui| {
         for accent in Accent::ALL.iter().rev() {
             swatch(ui, &look, &mut s.accent, *accent);
@@ -458,6 +463,49 @@ mod tests {
     use crate::settings::MIN_WIDTH;
     use crate::ui::test_support::{Harness, past_right_edge, unnamed};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn mica_can_be_selected_after_rejection_only_when_glass_is_available() {
+        let harness = Harness::new(Density::Comfortable);
+        let render = |s: &mut Settings, status, support, events: Vec<egui::Event>| {
+            harness.run_with_events(440.0, 96.0, events, |ui| {
+                backdrop_selector(ui, &harness.look, s, status, support);
+            })
+        };
+        let mut s = Settings { glass: true, backdrop: Backdrop::Acrylic, ..Default::default() };
+        let frame = render(&mut s, GlassStatus::Rejected, Support::Full, Vec::new());
+        let pos = frame.widgets.iter().find(|w| w.name == "Mica").and_then(|w| w.bounds).expect("Mica").center();
+        for (glass, status, support, expected) in [
+            (true, GlassStatus::Rejected, Support::Full, Backdrop::Mica),
+            (true, GlassStatus::Active, Support::Full, Backdrop::Mica),
+            (false, GlassStatus::Rejected, Support::Full, Backdrop::Acrylic),
+            (true, GlassStatus::TurnedOff, Support::Full, Backdrop::Acrylic),
+            (true, GlassStatus::RendererFallback, Support::Full, Backdrop::Acrylic),
+            (true, GlassStatus::HighContrast, Support::Full, Backdrop::Acrylic),
+            (true, GlassStatus::TransparencyOff, Support::Full, Backdrop::Acrylic),
+            (true, GlassStatus::Unsupported, Support::None, Backdrop::Acrylic),
+            (true, GlassStatus::Rejected, Support::None, Backdrop::Acrylic),
+            (true, GlassStatus::Active, Support::MicaOnly, Backdrop::Acrylic),
+            (true, GlassStatus::Rejected, Support::MicaOnly, Backdrop::Acrylic),
+        ] {
+            s.glass = glass;
+            s.backdrop = Backdrop::Acrylic;
+            render(&mut s, status, support, Vec::new());
+            for pressed in [true, false] {
+                let events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                render(&mut s, status, support, events);
+            }
+            assert_eq!(s.backdrop, expected, "glass={glass}, {status:?}, {support:?}");
+        }
+    }
 
     /// Renders Settings at `window_width`, with one failed shortcut binding so the
     /// "Not active: <reason>" line (the longest text in the editor) is present.

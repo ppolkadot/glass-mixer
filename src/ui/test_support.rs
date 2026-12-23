@@ -18,11 +18,17 @@ use std::collections::{HashMap, HashSet};
 /// What the settled accessibility tree says about one reachable widget.
 #[derive(Clone, Debug)]
 pub struct Widget {
+    pub node: accesskit::NodeId,
     pub role: accesskit::Role,
     pub name: String,
     pub value: Option<String>,
+    pub numeric_value: Option<f64>,
     pub disabled: bool,
     pub focused: bool,
+    pub expanded: Option<bool>,
+    pub selected: Option<bool>,
+    /// The option a focused combo box points at.
+    pub active: bool,
     pub has_description: bool,
     pub bounds: Option<Rect>,
 }
@@ -71,12 +77,23 @@ impl Harness {
         width: f32,
         height: f32,
         events: Vec<egui::Event>,
+        ui_fn: impl FnMut(&mut egui::Ui),
+    ) -> Frame {
+        self.run_with_events_frames(width, height, events, 4, ui_fn)
+    }
+
+    pub fn run_with_events_frames(
+        &self,
+        width: f32,
+        height: f32,
+        events: Vec<egui::Event>,
+        frames: usize,
         mut ui_fn: impl FnMut(&mut egui::Ui),
     ) -> Frame {
         let mut pending_events = Some(events);
         let mut last_update: Option<accesskit::TreeUpdate> = None;
         let mut content_right = 0.0_f32;
-        for _ in 0..4 {
+        for _ in 0..frames {
             let t = self.time.get() + 0.01;
             self.time.set(t);
             let input = egui::RawInput {
@@ -149,8 +166,13 @@ impl Harness {
                 role: node.role(),
                 name,
                 value: node.value().map(str::to_owned),
+                numeric_value: node.numeric_value(),
                 disabled: node.is_disabled(),
+                node: id,
                 focused: id == focus_id,
+                expanded: node.is_expanded(),
+                selected: node.is_selected(),
+                active: raw_nodes.get(&focus_id).and_then(|n| n.active_descendant()) == Some(id),
                 has_description: node.description().is_some_and(|d| !d.is_empty()),
                 bounds: node.bounds().map(|b| {
                     Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))

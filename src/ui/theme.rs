@@ -26,6 +26,7 @@ pub struct Palette {
     pub accent_soft: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
+    pub warning: Color32,
     pub playing: Color32,
     pub focus: Color32,
     /// Neutral fill for the active segment/tab pill.
@@ -82,6 +83,7 @@ pub fn palette(dark: bool, glass: bool, accent: Accent, high_contrast: bool) -> 
             accent_soft: alpha(accent, 60),
             on_accent: Color32::BLACK,
             danger: hex(0xff6b6b),
+            warning: hex(0xffd60a),
             playing: hex(0x3ff23f),
             focus: Color32::WHITE,
             selection: accent,
@@ -109,6 +111,7 @@ pub fn palette(dark: bool, glass: bool, accent: Accent, high_contrast: bool) -> 
             accent_soft: alpha(accent_c, 48),
             on_accent: hex(0x101014),
             danger: hex(0xff8a8a),
+            warning: hex(0xf59e0b),
             playing: hex(0x4ade80),
             focus: hex(0xffffff),
             selection: if glass { Color32::from_rgba_unmultiplied(255, 255, 255, 34) } else { hex(0x383844) },
@@ -134,6 +137,7 @@ pub fn palette(dark: bool, glass: bool, accent: Accent, high_contrast: bool) -> 
             accent_soft: alpha(accent_c, 36),
             on_accent: hex(0xffffff),
             danger: hex(0xc81e1e),
+            warning: hex(0x995400),
             playing: hex(0x15803d),
             focus: hex(0x16161d),
             selection: hex(0xffffff),
@@ -196,6 +200,11 @@ pub fn apply(ctx: &egui::Context, p: &Palette, m: &Metrics, animations: bool) {
         ..Default::default()
     };
     style.animation_time = if animations { 0.16 } else { 0.0 };
+    style.scroll_animation = if animations && !p.high_contrast {
+        egui::style::ScrollAnimation::duration(0.12)
+    } else {
+        egui::style::ScrollAnimation::none()
+    };
     style.spacing.item_spacing = Vec2::new(8.0, if m.row_height > 46.0 { 8.0 } else { 4.0 });
     style.spacing.button_padding = Vec2::new(10.0, 6.0);
     style.spacing.interact_size = Vec2::new(40.0, m.button - 4.0);
@@ -247,7 +256,11 @@ pub fn apply(ctx: &egui::Context, p: &Palette, m: &Metrics, animations: bool) {
     style.visuals = v;
     // Same style for egui's dark and light slots: the theme is chosen by us, and the
     // native title bar is themed through DWM in `platform::backdrop`.
-    ctx.options_mut(|o| o.sync_window_theme = false);
+    ctx.options_mut(|o| {
+        o.sync_window_theme = false;
+        // A notch travels roughly one mixer row. Pixel-based trackpad input is untouched.
+        o.input_options.line_scroll_speed = 48.0;
+    });
     ctx.all_styles_mut(|s| *s = style.clone());
 }
 
@@ -274,6 +287,88 @@ mod tests {
                 let p = palette(dark, false, accent, false);
                 assert!(contrast(p.text, p.base) >= 4.5);
                 assert!(contrast(p.text_muted, p.surface) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_glides_one_row_without_overshoot() {
+        use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, pos2, vec2};
+        let h = crate::ui::test_support::Harness::new(Density::Comfortable);
+        apply(&h.ctx, &h.look.p, &h.look.m, true);
+        let frame = |events, frames| {
+            let mut offset = 0.0;
+            h.run_with_events_frames(360.0, 140.0, events, frames, |ui| {
+                offset = egui::ScrollArea::vertical()
+                    .max_height(100.0)
+                    .show(ui, |ui| ui.allocate_space(vec2(200.0, 500.0)))
+                    .state
+                    .offset
+                    .y;
+            });
+            offset
+        };
+        assert_eq!(frame(vec![Event::PointerMoved(pos2(50.0, 50.0))], 2), 0.0);
+        let first = frame(
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, -1.0),
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }],
+            1,
+        );
+        let middle = frame(vec![], 3);
+        let settled = frame(vec![], 32);
+        assert!(0.0 < first && first < middle && middle < settled, "{first}, {middle}, {settled}");
+        assert!((47.0..=49.0).contains(&settled), "one wheel notch traveled {settled} points");
+        assert_eq!(frame(vec![], 4), settled);
+    }
+
+    #[test]
+    fn tab_to_offscreen_control_animates_only_with_motion_enabled() {
+        use egui::{Event, Key, Modifiers};
+        for (animations, high_contrast) in [(true, false), (false, false), (true, true)] {
+            let h = crate::ui::test_support::Harness::new(Density::Comfortable);
+            let p = palette(true, false, Accent::Violet, high_contrast);
+            apply(&h.ctx, &p, &h.look.m, animations);
+            let frame = |events, frames, focus_first| {
+                let mut offset = 0.0;
+                let mut focused = false;
+                h.run_with_events_frames(360.0, 140.0, events, frames, |ui| {
+                    offset = egui::ScrollArea::vertical()
+                        .max_height(100.0)
+                        .show(ui, |ui| {
+                            let first = ui.button("First");
+                            if focus_first {
+                                first.request_focus();
+                            }
+                            ui.add_space(200.0);
+                            let last = crate::ui::widgets::scroll_on_focus(ui.button("Last"));
+                            focused = last.has_focus();
+                            ui.add_space(160.0);
+                        })
+                        .state
+                        .offset
+                        .y;
+                });
+                (offset, focused)
+            };
+            frame(vec![], 3, true);
+            let tab = |pressed| Event::Key {
+                key: Key::Tab,
+                physical_key: Some(Key::Tab),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let (early, focused) = frame(vec![tab(true), tab(false)], 3, false);
+            let (settled, still_focused) = frame(vec![], 20, false);
+            assert!(focused && still_focused && settled > 100.0, "{focused}, {still_focused}, {settled}");
+            if animations && !high_contrast {
+                assert!(early > 0.0 && early < settled, "{early}, {settled}");
+            } else {
+                assert_eq!(early, settled, "focus should reveal immediately without animation");
             }
         }
     }

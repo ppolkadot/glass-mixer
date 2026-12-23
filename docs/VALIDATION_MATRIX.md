@@ -25,6 +25,14 @@ audio, one monitor at 100 % scaling.
 | Windows 10 (the installer's minimum is build 17763) | **Not tested** | Needs a Windows 10 machine. The per-app device interface has a separate ID before Windows 10 21H2; that variant has never run. |
 | Windows Server 2022 and the latest Server image (hosted CI) | **Automated** | Build, format, lint, unit tests. `ci.yml` runs both; Server images have no audio devices or interactive desktop, so nothing else runs there. |
 
+## 0.8.0 candidate
+
+**Automated / simulated:** 323 Windows tests passed; 17 were ignored. This
+includes native device-picker input, slider ownership and smooth scrolling
+checks. This version was not manually tested with physical audio devices,
+Narrator, or an installed upgrade. The older physical results
+do not validate this candidate.
+
 ## Stability candidate: attended release checks
 
 The historical results above do not approve a new candidate. Use a disposable

@@ -30,6 +30,7 @@ pub enum GlassStatus {
     TransparencyOff,
     HighContrast,
     Unsupported,
+    Rejected,
     RendererFallback,
 }
 
@@ -41,6 +42,7 @@ impl GlassStatus {
             GlassStatus::TransparencyOff => "Windows transparency is off; using a solid background",
             GlassStatus::HighContrast => "High contrast is on; using a solid background",
             GlassStatus::Unsupported => "Unsupported on this version of Windows",
+            GlassStatus::Rejected => "Windows rejected the backdrop. Using a solid background.",
             GlassStatus::RendererFallback => "Fallback renderer active; using a solid background",
         }
     }

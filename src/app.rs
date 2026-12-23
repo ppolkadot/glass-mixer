@@ -62,6 +62,56 @@ fn meters_wanted(shown: bool, show_meters: bool, software_renderer: bool) -> boo
     shown && show_meters && !software_renderer
 }
 
+#[derive(Clone, Copy)]
+struct GlassPolicy {
+    key: BackdropRetryKey,
+    support: Support,
+    force_opaque: bool,
+    transparency: bool,
+}
+
+impl GlassPolicy {
+    fn status(self, rejection: &BackdropRejection) -> GlassStatus {
+        if !self.key.glass {
+            GlassStatus::TurnedOff
+        } else if self.force_opaque {
+            GlassStatus::RendererFallback
+        } else if self.key.high_contrast {
+            GlassStatus::HighContrast
+        } else if !self.transparency {
+            GlassStatus::TransparencyOff
+        } else if self.support == Support::None {
+            GlassStatus::Unsupported
+        } else if !rejection.may_try(self.key) {
+            GlassStatus::Rejected
+        } else {
+            GlassStatus::Active
+        }
+    }
+
+    /// A missing window leaves the last applied request unchanged.
+    fn apply_if_changed(
+        self,
+        rejection: &mut BackdropRejection,
+        last: &mut Option<(Option<Backdrop>, bool)>,
+        dark: bool,
+        apply: impl FnOnce(Option<Backdrop>) -> Option<Applied>,
+    ) -> Option<Applied> {
+        rejection.reset_for(self.key);
+        let requested = (self.status(rejection) == GlassStatus::Active).then_some(self.key.backdrop);
+        if *last == Some((requested, dark)) {
+            return None;
+        }
+        let applied = apply(requested)?;
+        if requested.is_some() {
+            rejection.record(self.key, applied);
+        }
+        // A retry key change can allow another attempt before the next solid frame.
+        *last = (requested.is_none() || applied.glass).then_some((requested, dark));
+        Some(applied)
+    }
+}
+
 #[derive(Clone)]
 pub struct StartOptions {
     pub store: SettingsStore,
@@ -339,38 +389,30 @@ impl MixerApp {
         }
     }
 
-    fn glass_status(&self) -> GlassStatus {
-        if !self.settings.glass {
-            GlassStatus::TurnedOff
-        } else if self.force_opaque {
-            GlassStatus::RendererFallback
-        } else if self.prefs.high_contrast {
-            GlassStatus::HighContrast
-        } else if !self.prefs.transparency {
-            GlassStatus::TransparencyOff
-        } else if self.support == Support::None || !self.backdrop_rejection.may_try(self.backdrop_retry_key()) {
-            GlassStatus::Unsupported
-        } else {
-            GlassStatus::Active
+    fn glass_policy(&self) -> GlassPolicy {
+        GlassPolicy {
+            key: self.backdrop_retry_key(),
+            support: self.support,
+            force_opaque: self.force_opaque,
+            transparency: self.prefs.transparency,
         }
+    }
+
+    fn glass_status(&self) -> GlassStatus {
+        self.glass_policy().status(&self.backdrop_rejection)
     }
 
     /// Applies the backdrop and egui style when anything affecting them changed.
     fn refresh_look(&mut self, ctx: &egui::Context) {
-        self.backdrop_rejection.reset_for(self.backdrop_retry_key());
         let dark = self.effective_dark() || self.prefs.high_contrast;
-        let want_glass = matches!(self.glass_status(), GlassStatus::Active);
-        let requested = want_glass.then_some(self.settings.backdrop);
-        if let Some(h) = self.hwnd
-            && self.backdrop_key != Some((requested, dark))
-        {
-            let applied = backdrop::apply(h, self.support, requested, dark);
+        if let Some(applied) = self.glass_policy().apply_if_changed(
+            &mut self.backdrop_rejection,
+            &mut self.backdrop_key,
+            dark,
+            |requested| self.hwnd.map(|h| backdrop::apply(h, self.support, requested, dark)),
+        ) {
             log::info!("backdrop applied: {applied:?}");
-            if requested.is_some() {
-                self.backdrop_rejection.record(self.backdrop_retry_key(), applied);
-            }
             self.applied = Some(applied);
-            self.backdrop_key = Some((requested, dark));
         }
         let glass = self.applied.is_some_and(|a| a.glass);
         let look = Look {
@@ -848,6 +890,9 @@ impl eframe::App for MixerApp {
         }
 
         let shown = self.hwnd.is_none_or(window::is_shown);
+        if !shown {
+            crate::ui::widgets::cancel_slider_gesture(ctx);
+        }
         self.audio.set_meters_wanted(meters_wanted(shown, self.settings.show_meters, self.software_renderer));
 
         let snapshot = self.audio.snapshot();
@@ -1137,6 +1182,117 @@ fn apply_style_if_changed(ctx: &egui::Context, seen: &mut Option<(Look, bool)>, 
 mod tests {
     use super::*;
     use crate::settings::Density;
+
+    fn acrylic_policy() -> GlassPolicy {
+        GlassPolicy {
+            key: BackdropRetryKey {
+                glass: true,
+                backdrop: Backdrop::Acrylic,
+                theme: ThemeMode::Dark,
+                dark: true,
+                high_contrast: false,
+                build: 22621,
+            },
+            support: Support::Full,
+            force_opaque: false,
+            transparency: true,
+        }
+    }
+
+    #[test]
+    fn rejected_acrylic_is_distinct_from_unsupported_windows() {
+        let policy = acrylic_policy();
+        let mut rejection = BackdropRejection::default();
+        assert_eq!(policy.status(&rejection), GlassStatus::Active);
+        rejection.record(policy.key, Applied { glass: false, dark: true, kind: None });
+        let status = policy.status(&rejection);
+        assert_ne!(status, GlassStatus::Unsupported, "DWM rejected Acrylic on a supported build");
+        assert_ne!(status, GlassStatus::Active);
+        assert!(status.description().contains("rejected"));
+    }
+
+    #[test]
+    fn glass_gates_take_precedence_over_rejection() {
+        let blocked = |policy: GlassPolicy, expected: GlassStatus| {
+            let mut rejection = BackdropRejection::default();
+            let solid = Applied { glass: false, dark: true, kind: None };
+            assert_eq!(policy.status(&rejection), expected);
+            let applied = policy.apply_if_changed(&mut rejection, &mut None, true, |requested| {
+                assert_eq!(requested, None);
+                Some(solid)
+            });
+            assert_eq!(applied, Some(solid));
+            assert!(rejection.may_try(policy.key));
+            rejection.record(policy.key, solid);
+            assert_eq!(policy.status(&rejection), expected);
+        };
+        let mut policy = acrylic_policy();
+        blocked(GlassPolicy { force_opaque: true, ..policy }, GlassStatus::RendererFallback);
+        policy.transparency = false;
+        blocked(policy, GlassStatus::TransparencyOff);
+        policy.key.high_contrast = true;
+        blocked(policy, GlassStatus::HighContrast);
+        blocked(GlassPolicy { transparency: true, ..policy }, GlassStatus::HighContrast);
+        policy.force_opaque = true;
+        blocked(policy, GlassStatus::RendererFallback);
+        policy.key.glass = false;
+        blocked(policy, GlassStatus::TurnedOff);
+
+        let mut policy = acrylic_policy();
+        policy.key.build = 19045;
+        policy.support = Support::for_build(policy.key.build);
+        blocked(policy, GlassStatus::Unsupported);
+        policy.key.build = 22000;
+        policy.support = Support::for_build(policy.key.build);
+        let mut rejection = BackdropRejection::default();
+        assert_eq!(policy.status(&rejection), GlassStatus::Active);
+        rejection.record(policy.key, Applied { glass: false, dark: true, kind: None });
+        assert_eq!(policy.status(&rejection), GlassStatus::Rejected);
+    }
+
+    #[test]
+    fn switching_from_rejected_acrylic_attempts_mica_once() {
+        for mica_accepted in [true, false] {
+            let mut policy = acrylic_policy();
+            let acrylic = policy.key;
+            let mut rejection = BackdropRejection::default();
+            let mut last = None;
+            for (kind, accepted) in [(Backdrop::Acrylic, false), (Backdrop::Mica, mica_accepted)] {
+                policy.key.backdrop = kind;
+                let mut calls = Vec::new();
+                for _ in 0..4 {
+                    let _ = policy.apply_if_changed(&mut rejection, &mut last, true, |requested| {
+                        calls.push(requested);
+                        let kind = requested.filter(|_| accepted);
+                        Some(Applied { glass: kind.is_some(), dark: true, kind })
+                    });
+                }
+                if accepted {
+                    assert_eq!(calls, [Some(kind)]);
+                    assert_eq!(policy.status(&rejection), GlassStatus::Active);
+                } else {
+                    assert_eq!(calls, [Some(kind), None], "one attempt followed by one clear");
+                    assert_eq!(policy.status(&rejection), GlassStatus::Rejected);
+                }
+            }
+            assert!(rejection.may_try(acrylic));
+        }
+    }
+
+    #[test]
+    fn retry_key_change_before_cleanup_allows_a_new_attempt() {
+        let mut policy = acrylic_policy();
+        let mut rejection = BackdropRejection::default();
+        let mut last = None;
+        for theme in [ThemeMode::Dark, ThemeMode::System] {
+            policy.key.theme = theme;
+            let applied = policy.apply_if_changed(&mut rejection, &mut last, true, |requested| {
+                assert_eq!(requested, Some(Backdrop::Acrylic));
+                Some(Applied { glass: false, dark: true, kind: None })
+            });
+            assert!(applied.is_some());
+        }
+    }
 
     #[test]
     fn title_bar_light_targets_clear_the_resize_band_at_fractional_scales() {

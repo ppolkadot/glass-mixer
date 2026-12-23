@@ -1,5 +1,12 @@
 # Testing
 
+## 0.8.0 candidate
+
+On Windows, version consistency, rustfmt, locked Clippy and the locked test suite passed.
+The suite ran 323 tests with 17 ignored, including the hardware and desktop cases.
+The native picker, slider ownership, idle-app search and scrolling checks used synthetic input.
+No attended hardware, Narrator or installer install/upgrade/uninstall test was run for 0.8.0.
+
 ## Unreleased recovery verification (2026-11-30)
 
 The recovery gate runs `cargo fmt --check`, `cargo clippy --locked
@@ -72,8 +79,7 @@ Recovery evidence at `recovery/0.7.1` (paths are relative to the repository):
 
 ## 0.6.0 readiness fixes (2026-11-13, `codex/0.6.0-readiness-fixes`)
 
-Fixes for findings F1-F7 from `docs/superpowers/plans/2026-11-13-0.6.0-readiness-remediation.md`,
-and for five further findings (F8-F12) from follow-up reviews.
+Fixes for findings F1-F7 from the readiness review and five further findings (F8-F12) from follow-up reviews.
 The release verification below is kept as the earlier record of the pre-fix build.
 
 - **Gate**, with every step's exit status checked (all exit 0):

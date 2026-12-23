@@ -311,9 +311,10 @@ fn header(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) -> bool {
             None if cx.snap.status == ServiceStatus::Starting => {
                 ui.label(RichText::new("Connecting to Windows audio…").color(look.p.text_muted));
             }
-            None => {
+            None if cx.snap.status == ServiceStatus::Ok => {
                 ui.label(RichText::new("Connect speakers or headphones.").small().color(look.p.text_muted));
             }
+            None => {}
         }
     });
     widgets::card_highlight(ui, look, card_resp.response.rect);
@@ -327,7 +328,12 @@ fn input_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
         if cx.snap.input.is_none() && cx.snap.inputs.is_empty() {
             ui.horizontal(|ui| {
                 device_label(ui, look, Symbol::MicSlash);
-                ui.label(RichText::new("No input device").color(look.p.text_muted));
+                let label = match &cx.snap.status {
+                    ServiceStatus::Starting => "Waiting for Windows audio",
+                    ServiceStatus::Unavailable(_) => "Input unavailable",
+                    ServiceStatus::Ok => "No input device",
+                };
+                ui.label(RichText::new(label).color(look.p.text_muted));
             });
             return;
         }
@@ -352,9 +358,12 @@ fn device_label(ui: &mut Ui, look: &Look, sym: Symbol) {
 fn device_combo(ui: &mut Ui, cx: &mut MixerCtx, flow: Flow, width: f32) {
     let devices = cx.snap.devices(flow);
     let current = cx.snap.endpoint(flow);
-    let none = match flow {
-        Flow::Output => "No output device",
-        Flow::Input => "No input device",
+    let none = match (&cx.snap.status, flow) {
+        (ServiceStatus::Starting, _) => "Connecting to Windows audio",
+        (ServiceStatus::Unavailable(_), Flow::Output) => "Output unavailable",
+        (ServiceStatus::Unavailable(_), Flow::Input) => "Input unavailable",
+        (ServiceStatus::Ok, Flow::Output) => "No output device",
+        (ServiceStatus::Ok, Flow::Input) => "No input device",
     };
     let selected = current
         .and_then(|ep| devices.iter().find(|d| d.id == ep.id))
@@ -366,32 +375,29 @@ fn device_combo(ui: &mut Ui, cx: &mut MixerCtx, flow: Flow, width: f32) {
         Flow::Input => "input",
     };
     ui.add_enabled_ui(can_switch, |ui| {
-        let response = egui::ComboBox::from_id_salt(("device", kind))
-            .width(width.max(80.0))
-            .truncate()
-            .icon(|ui, rect, visuals, _open| {
-                widgets::paint_symbol(ui.painter(), rect, Symbol::ChevronDown, visuals.fg_stroke.color);
+        let items: Vec<_> = devices
+            .iter()
+            .map(|d| widgets::PickerItem {
+                value: d.id.clone(),
+                label: crate::audio::device_label(d, devices),
+                selected: d.is_default,
             })
-            .selected_text(RichText::new(&selected).font(semibold(14.0)))
-            .show_ui(ui, |ui| {
-                for d in devices {
-                    if ui.selectable_label(d.is_default, crate::audio::device_label(d, devices)).clicked()
-                        && !d.is_default
-                    {
-                        cx.audio.send(Command::SetDefaultDevice { flow, id: d.id.clone() });
-                    }
-                }
-            })
-            .response;
+            .collect();
+        let name = format!("{} device", if flow == Flow::Output { "Output" } else { "Input" });
+        let text = RichText::new(&selected).font(semibold(14.0));
+        let (response, picked) =
+            widgets::picker(ui, cx.look, egui::Id::new(("device", kind)), &name, width.max(80.0), text, &items);
+        if let Some(id) = picked.filter(|id| devices.iter().any(|d| d.id == *id && !d.is_default)) {
+            cx.audio.send(Command::SetDefaultDevice { flow, id });
+        }
         let hint = if can_switch {
             selected.clone()
         } else if devices.is_empty() {
-            format!("No {kind} devices are available")
+            if cx.snap.status == ServiceStatus::Ok { format!("No {kind} devices are available") } else { none.into() }
         } else {
             "Switching the default device isn't available on this system".to_string()
         };
-        widgets::set_name(ui, &response, &format!("{} device", if flow == Flow::Output { "Output" } else { "Input" }));
-        response.on_hover_text(hint).on_disabled_hover_text(selected.to_string());
+        response.on_hover_text(&hint).on_disabled_hover_text(&hint);
     });
 }
 
@@ -428,12 +434,13 @@ fn endpoint_row(
             });
         let a11y = format!("{} volume", ep.name);
         let response = Slider { muted: ep.muted, meter, ..Slider::volume(&mut v, &a11y, width) }
+            .for_target(&target)
             .wheel_percent(cx.settings.wheel_step)
             .show(ui, &look.p);
         if response.changed() {
             st.hold(target.clone(), v);
             cx.audio.send(Command::SetDeviceVolume { id: ep.id.clone(), volume: v });
-        } else if response.dragged() {
+        } else if response.holding {
             st.hold(target, v);
         }
         let pct = if ep.muted { "Muted".to_string() } else { format!("{}%", to_percent(v)) };
@@ -526,18 +533,16 @@ fn endpoint_balance(ui: &mut Ui, st: &mut MixerState, cx: &MixerCtx, ep: &Endpoi
             let mut b = st.value(&target, balance);
             let response =
                 Slider::balance(&mut b, &format!("{} balance", ep.name), (ui.available_width() - 60.0).min(220.0))
+                    .for_target(&target)
                     .show(ui, &cx.look.p);
-            if response.double_clicked() {
-                b = 0.0;
-            }
-            if response.changed() || response.double_clicked() {
+            if response.changed() || response.reset {
                 st.hold(target.clone(), b);
                 cx.audio.send(Command::SetDeviceBalance { id: ep.id.clone(), balance: b });
-            } else if response.dragged() {
+            } else if response.holding {
                 st.hold(target, b);
             }
             ui.label("R");
-            response.on_hover_text("Double-click to center");
+            response.response.on_hover_text("Double-click to center");
         });
     } else {
         ui.add(
@@ -697,15 +702,28 @@ fn disconnected_pins(ui: &mut Ui, cx: &mut MixerCtx, connected: &[crate::audio::
 
 fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
     let look = cx.look;
+    let mut idle_matches = 0;
     let visible: Vec<AppEntry> = crate::audio::preferences::rows_with_pins(&cx.snap.apps, &cx.settings.pinned_apps)
         .into_iter()
-        .filter(|a| {
-            cx.settings.pinned_apps.iter().any(|p| p.key == a.key)
-                || show_with_idle_filter(&a.key, a.activity, cx.settings.show_inactive_apps)
-        })
         .filter(|a| matches_filter(st.display_name(a), &st.filter))
+        .filter(|a| {
+            let visible = cx.settings.pinned_apps.iter().any(|p| p.key == a.key)
+                || show_with_idle_filter(&a.key, a.activity, cx.settings.show_inactive_apps);
+            idle_matches += usize::from(!visible);
+            visible
+        })
         .collect();
 
+    let search_id = ui.make_persistent_id("apps-filter");
+    let restore_key = search_id.with("restore-after-reveal");
+    let restore_after_draw = ui.ctx().data(|d| d.get_temp::<egui::Id>(restore_key)).filter(|&button_id| {
+        let may_restore = ui.memory(|mem| mem.focused().is_none_or(|id| id == button_id));
+        let activation_released = !ui.input(|i| i.key_down(Key::Enter) || i.key_down(Key::Space));
+        if !may_restore || activation_released {
+            ui.ctx().data_mut(|d| d.remove::<egui::Id>(restore_key));
+        }
+        may_restore && activation_released
+    });
     ui.horizontal(|ui| {
         ui.add_space(2.0);
         ui.label(RichText::new("Apps").font(semibold(15.0)));
@@ -720,15 +738,22 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
             }
             let search = ui.add(
                 egui::TextEdit::singleline(&mut st.filter)
+                    .id(search_id)
                     .hint_text("Filter apps")
                     .desired_width(ui.available_width().min(152.0)),
             );
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            // Pending repeats can share the release frame; draw the editor first
+            // so that it never interprets those events as filter input.
+            if restore_after_draw
+                .is_some_and(|button_id| ui.memory(|mem| mem.focused().is_none_or(|id| id == button_id)))
+                || ui.input(|i| i.modifiers.command && i.key_pressed(Key::F))
+            {
                 search.request_focus();
             }
             if search.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 st.filter.clear();
             }
+
             widgets::set_name(ui, &search, "Filter apps");
             search.on_hover_text("Ctrl+F");
             let (mag_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -738,16 +763,41 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
     ui.add_space(4.0);
 
     if visible.is_empty() {
+        // The header already describes audio startup/recovery; an empty snapshot
+        // must not imply that there were no matching applications.
+        if cx.snap.status != ServiceStatus::Ok {
+            return;
+        }
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            let text = if !st.filter.trim().is_empty() {
+            let searching = !st.filter.trim().is_empty();
+            let reveal_idle = searching && idle_matches > 0;
+            let text = if reveal_idle {
+                if idle_matches == 1 {
+                    "1 idle app matches.".into()
+                } else {
+                    format!("{idle_matches} idle apps match.")
+                }
+            } else if searching {
                 format!("No apps match “{}”.", st.filter.trim())
-            } else if cx.snap.status == ServiceStatus::Ok {
-                "No active apps.\nApps appear here when they play sound.".to_string()
             } else {
-                String::new()
+                "No active apps.\nApps appear here when they play sound.".into()
             };
             ui.label(RichText::new(text).color(look.p.text_muted));
+            if reveal_idle {
+                let button = ui.button("Show idle apps");
+                if button.clicked() {
+                    cx.settings.show_inactive_apps = true;
+                    // The button disappears. Wait out held activation keys before
+                    // focusing an editor that would otherwise receive their repeats.
+                    if ui.input(|i| i.key_down(Key::Enter) || i.key_down(Key::Space)) {
+                        ui.memory_mut(|mem| mem.surrender_focus(button.id));
+                        ui.ctx().data_mut(|d| d.insert_temp(restore_key, button.id));
+                    } else {
+                        ui.memory_mut(|mem| mem.request_focus(search_id));
+                    }
+                }
+            }
         });
         return;
     }
@@ -947,12 +997,13 @@ fn app_row(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry) 
             let meter = cx.settings.show_meters.then(|| cx.meters.apps.get(&app.key).copied().unwrap_or(0.0));
             let a11y = format!("{name} volume");
             let response = Slider { muted: app.muted, meter, ..Slider::volume(&mut v, &a11y, width) }
+                .for_target(&target)
                 .wheel_percent(cx.settings.wheel_step)
                 .show(ui, p);
             if response.changed() {
                 st.hold(target.clone(), v);
                 cx.audio.send(Command::SetAppVolume { key: app.key.clone(), volume: v });
-            } else if response.dragged() {
+            } else if response.holding {
                 st.hold(target, v);
             }
             percent_label(ui, look, &format!("{}%", to_percent(v)), app.muted);
@@ -1032,17 +1083,16 @@ fn details(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry, 
                 let mut b = st.value(&target, balance);
                 let width = (ui.available_width() - 70.0).min(220.0);
                 let a11y = format!("{name} balance");
-                let response = Slider { muted: app.muted, ..Slider::balance(&mut b, &a11y, width) }.show(ui, p);
-                if response.changed() {
+                let response = Slider { muted: app.muted, ..Slider::balance(&mut b, &a11y, width) }
+                    .for_target(&target)
+                    .show(ui, p);
+                if response.changed() || response.reset {
                     st.hold(target.clone(), b);
                     cx.audio.send(Command::SetAppBalance { key: app.key.clone(), balance: b });
-                } else if response.dragged() {
+                } else if response.holding {
                     st.hold(target, b);
                 }
                 ui.label(RichText::new("R").small().color(p.text_muted));
-                if response.double_clicked() {
-                    cx.audio.send(Command::SetAppBalance { key: app.key.clone(), balance: 0.0 });
-                }
             }
             BalanceState::Mixed => {
                 ui.label(RichText::new("Differs between streams").small().color(p.text_muted))
@@ -1142,8 +1192,16 @@ fn output_choice(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppE
         Route::Device(id) => Some(id.clone()),
         _ => None,
     };
-    let pending =
-        st.routing.get(&app.key).filter(|(want, at)| now - *at < ROUTING_PENDING && *want != snapshot_route).cloned();
+    // Device IDs may come back in another letter case.
+    let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (a, b) => a == b,
+    };
+    let pending = st
+        .routing
+        .get(&app.key)
+        .filter(|(want, at)| now - *at < ROUTING_PENDING && !same(want, &snapshot_route))
+        .cloned();
     let shown = pending.as_ref().map_or(snapshot_route.clone(), |(want, _)| want.clone());
     if pending.is_none() {
         st.routing.remove(&app.key);
@@ -1164,23 +1222,24 @@ fn output_choice(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppE
         ui.add_space(indent);
         ui.label(RichText::new("Output").color(p.text_muted));
         ui.add_enabled_ui(cx.snap.can_route_apps && app.route != Route::Unknown, |ui| {
-            let response = egui::ComboBox::from_id_salt(("app-output", &app.key))
-                .width((ui.available_width() - 8.0).clamp(80.0, 240.0))
-                .truncate()
-                .icon(|ui, rect, visuals, _open| {
-                    widgets::paint_symbol(ui.painter(), rect, Symbol::ChevronDown, visuals.fg_stroke.color);
+            let items: Vec<_> = std::iter::once(None)
+                .chain(cx.snap.outputs.iter().map(|d| Some(d.id.clone())))
+                .map(|option| widgets::PickerItem {
+                    label: label(&option),
+                    selected: same(&option, &shown),
+                    value: option,
                 })
-                .selected_text(label(&shown))
-                .show_ui(ui, |ui| {
-                    let options = std::iter::once(None).chain(cx.snap.outputs.iter().map(|d| Some(d.id.clone())));
-                    for option in options {
-                        if ui.selectable_label(option == shown, label(&option)).clicked() && option != shown {
-                            choice = Some(option);
-                        }
-                    }
-                })
-                .response;
-            widgets::set_name(ui, &response, &format!("{name} output device"));
+                .collect();
+            let (response, picked) = widgets::picker(
+                ui,
+                look,
+                egui::Id::new(("app-output", &app.key)),
+                &format!("{name} output device"),
+                (ui.available_width() - 8.0).clamp(80.0, 240.0),
+                RichText::new(label(&shown)),
+                &items,
+            );
+            choice = picked.filter(|option| !same(option, &shown));
             response.on_hover_text("Saved per app across restarts.");
         });
     });
@@ -1278,12 +1337,13 @@ fn streams(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry, 
                 let width = ui.available_width() - 42.0 - ui.spacing().item_spacing.x - 4.0;
                 let a11y = format!("{name} stream {n} volume");
                 let response = Slider { muted: stream.muted, ..Slider::volume(&mut v, &a11y, width) }
+                    .for_target(&target)
                     .wheel_percent(cx.settings.wheel_step)
                     .show(ui, p);
                 if response.changed() {
                     st.hold(target.clone(), v);
                     cx.audio.send(Command::SetStreamVolume { id: stream.id.clone(), volume: v });
-                } else if response.dragged() {
+                } else if response.holding {
                     st.hold(target, v);
                 }
                 percent_label(ui, look, &format!("{}%", to_percent(v)), stream.muted);
@@ -1488,6 +1548,653 @@ mod layout_tests {
             "{what}: content reaches {} in a {width}-wide window",
             frame.content_right
         );
+    }
+
+    #[test]
+    fn app_filter_explains_hidden_idle_matches_only_when_audio_is_ready() {
+        let harness = Harness::new(Density::Comfortable);
+        let look = harness.look;
+        let (audio, meters) = (AudioHandle::detached(), Meters::default());
+        let mut snap = snapshot();
+        let mut settings = Settings { show_inactive_apps: false, ..Settings::default() };
+        let (mut state, mut icons) = (MixerState::default(), IconService::detached());
+        state.filter = "media player".into();
+        let mut render = |snap: &AudioSnapshot, events| {
+            harness.run_with_events(328.0, 560.0, events, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            })
+        };
+        let frame = render(&snap, vec![]);
+        assert!(frame.widgets.iter().any(|w| w.name == "1 idle app matches."));
+        assert!(frame.widgets.iter().any(|w| w.name == "Show idle apps" && is_interactive(w.role)));
+        for status in [ServiceStatus::Starting, ServiceStatus::Unavailable("Offline".into())] {
+            snap.status = status;
+            let frame = render(&snap, vec![]);
+            assert!(!frame.widgets.iter().any(|w| w.name.starts_with("No apps match") || w.name == "Show idle apps"));
+        }
+        snap.status = ServiceStatus::Ok;
+        let frame = render(&snap, vec![]);
+        let button = frame.widgets.iter().find(|w| w.name == "Show idle apps").unwrap();
+        let pos = button.bounds.expect("button bounds").center();
+        use egui::{Event, Modifiers, PointerButton};
+        let press =
+            |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        render(&snap, vec![Event::PointerMoved(pos), press(true)]);
+        let frame = render(&snap, vec![press(false)]);
+        assert!(frame.widgets.iter().any(|w| w.name.contains("A Media Player With A Remarkably Long Display Name")));
+        assert!(frame.widgets.iter().any(|w| w.name == "Filter apps" && w.focused));
+        assert!(!frame.widgets.iter().any(|w| w.name == "Show idle apps"));
+        assert!(settings.show_inactive_apps);
+    }
+
+    #[test]
+    fn mixer_does_not_mistake_audio_recovery_for_missing_devices() {
+        let harness = Harness::new(Density::Comfortable);
+        let look = harness.look;
+        let (audio, meters) = (AudioHandle::detached(), Meters::default());
+        let (mut settings, mut state, mut icons) =
+            (Settings::default(), MixerState::default(), IconService::detached());
+        let mut render = |status| {
+            let snap = AudioSnapshot { status, ..Default::default() };
+            harness.run(328.0, 560.0, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap: &snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            })
+        };
+        for status in [ServiceStatus::Starting, ServiceStatus::Unavailable("Offline".into())] {
+            let offline = matches!(status, ServiceStatus::Unavailable(_));
+            let frame = render(status);
+            assert!(!frame.widgets.iter().any(|w| matches!(
+                w.name.as_str(),
+                "No input device" | "No output device" | "Connect speakers or headphones."
+            ) || w.value.as_deref() == Some("No output device")));
+            assert_eq!(frame.widgets.iter().filter(|w| w.name == "Retry now").count(), usize::from(offline));
+        }
+        let frame = render(ServiceStatus::Ok);
+        assert!(frame.widgets.iter().any(|w| w.name == "No input device"));
+        assert!(frame.widgets.iter().any(|w| w.name == "Connect speakers or headphones."));
+    }
+
+    #[test]
+    fn revealing_idle_apps_with_a_held_key_preserves_filter_and_focus() {
+        use egui::{Event, Modifiers, accesskit};
+
+        for key in [Key::Enter, Key::Space] {
+            let harness = Harness::new(Density::Comfortable);
+            let look = harness.look;
+            let (audio, commands) = AudioHandle::detached_recording();
+            let (snap, meters) = (snapshot(), Meters::default());
+            let mut settings = Settings { show_inactive_apps: false, ..Settings::default() };
+            let (mut state, mut icons) = (MixerState::default(), IconService::detached());
+            state.filter = "media player".into();
+            let mut render = |events| {
+                harness.run_with_events(328.0, 560.0, events, |ui| {
+                    let mut cx = MixerCtx {
+                        audio: &audio,
+                        snap: &snap,
+                        meters: &meters,
+                        look: &look,
+                        settings: &mut settings,
+                        icons: &mut icons,
+                    };
+                    show(ui, &mut state, &mut cx);
+                })
+            };
+            let frame = render(vec![]);
+            let button = frame.widgets.iter().find(|w| w.name == "Show idle apps").unwrap();
+            let focus = render(vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: button.node,
+                data: None,
+            })]);
+            assert!(focus.widgets.iter().any(|w| w.name == "Show idle apps" && w.focused));
+            let key_input =
+                |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            render(vec![key_input(true)]);
+            for _ in 0..3 {
+                let mut events = vec![key_input(true)];
+                if key == Key::Space {
+                    events.push(Event::Text(" ".into()));
+                }
+                render(events);
+            }
+            let mut release_batch = vec![key_input(true)];
+            if key == Key::Space {
+                release_batch.push(Event::Text(" ".into()));
+            }
+            release_batch.push(key_input(false));
+            let frame = render(release_batch);
+            assert!(frame.widgets.iter().any(|w| w.name == "Filter apps" && w.focused), "{key:?}");
+            assert!(settings.show_inactive_apps, "{key:?}");
+            assert_eq!(state.filter, "media player", "{key:?}");
+            assert!(commands.try_recv().is_err(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn output_picker_commits_only_on_enter_and_restores_focus() {
+        use crate::audio::Msg;
+        use egui::{Event, Modifiers, PointerButton};
+        let harness = Harness::new(Density::Comfortable);
+        let look = harness.look;
+        let (audio, commands) = AudioHandle::detached_recording();
+        let (mut settings, mut icons, mut state) =
+            (Settings::default(), IconService::detached(), MixerState::default());
+        let mut snap = snapshot();
+        std::sync::Arc::make_mut(&mut snap.outputs).push(DeviceInfo {
+            id: "second".into(),
+            name: "Second output".into(),
+            is_default: false,
+        });
+        let meters = Meters::default();
+        let mut render = |events| {
+            harness.run_with_events(450.0, 560.0, events, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap: &snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            })
+        };
+        let output = |frame: &Frame| frame.widgets.iter().find(|w| w.name == "Output device").unwrap().clone();
+        let pos = output(&render(vec![])).bounds.unwrap().center();
+        let click =
+            |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let key = |key| {
+            vec![
+                Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+            ]
+        };
+        render(vec![Event::PointerMoved(pos), click(true)]);
+        render(vec![click(false)]);
+        render(key(Key::End));
+        assert!(commands.try_recv().is_err(), "moving inside the picker must not send an audio command");
+        let frame = render(key(Key::Enter));
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            matches!(&sent[..], [Msg::Cmd(Command::SetDefaultDevice { flow: Flow::Output, id })] if id == "second"),
+            "Enter should select only the highlighted output, got: {sent:?}"
+        );
+        assert!(output(&frame).focused, "focus must return to the output picker");
+        render(key(Key::Enter));
+        render(key(Key::End));
+        let frame = render(key(Key::Escape));
+        assert!(output(&frame).focused, "Escape should restore picker focus");
+        assert!(commands.try_recv().is_err(), "cancelling must not send an audio command");
+    }
+
+    /// The real Mixer view with four devices and a recorder instead of the audio engine.
+    struct Picker {
+        harness: Harness,
+        audio: AudioHandle,
+        sent: crossbeam_channel::Receiver<crate::audio::Msg>,
+        settings: Settings,
+        icons: IconService,
+        state: MixerState,
+        snap: AudioSnapshot,
+        name: &'static str,
+    }
+
+    const PICKERS: [&str; 3] = ["Output device", "Input device", "App1 output device"];
+
+    fn key_event(key: Key, pressed: bool, repeat: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE }
+    }
+
+    impl Picker {
+        /// Focuses the named picker with Tab, list closed.
+        fn new(name: &'static str) -> Self {
+            let (audio, sent) = AudioHandle::detached_recording();
+            let devices = ["Alpha", "Bravo", "Charlie", "Delta"].map(|n| {
+                let mut d = device(&format!("id-{n}"), n);
+                d.is_default = n == "Bravo";
+                d
+            });
+            let mut snap = snapshot();
+            snap.outputs = std::sync::Arc::new(devices.to_vec());
+            snap.inputs = snap.outputs.clone();
+            snap.output = Some(endpoint("id-Bravo", "Bravo", 0.3));
+            snap.input = snap.output.clone();
+            snap.can_switch_default = true;
+            snap.can_route_apps = true;
+            snap.apps = (0..5)
+                .map(|i| {
+                    let mut a = app(AppKey::Exe(format!(r"c:\apps\a{i}.exe")), &format!("App{i}"));
+                    a.volume = 0.3;
+                    a.activity = Activity::Playing;
+                    a
+                })
+                .collect();
+            // Windows may report the saved route in another letter case.
+            snap.apps[1].route = Route::Device("ID-BRAVO".into());
+            let mut state = MixerState::default();
+            state.expanded.insert(snap.apps[1].key.clone());
+            let harness = Harness::new(Density::Comfortable);
+            let (settings, icons) = (Settings::default(), IconService::detached());
+            let mut picker = Self { harness, audio, sent, settings, icons, state, snap, name };
+            picker.pass(vec![]);
+            let focused = (0..60).any(|_| picker.key(Key::Tab).widgets.iter().any(|w| w.focused && w.name == name));
+            assert!(focused, "Tab never reached {name}");
+            picker.commands();
+            picker
+        }
+
+        fn pass(&mut self, events: Vec<egui::Event>) -> Frame {
+            self.frames(events, 4)
+        }
+
+        fn frames(&mut self, events: Vec<egui::Event>, frames: usize) -> Frame {
+            let Self { harness, audio, settings, icons, state, snap, .. } = self;
+            let (look, meters) = (harness.look, Meters::default());
+            harness.run_with_events_frames(450.0, 700.0, events, frames, |ui| {
+                let mut cx = MixerCtx { audio, snap, meters: &meters, look: &look, settings, icons };
+                show(ui, state, &mut cx);
+            })
+        }
+
+        fn key(&mut self, key: Key) -> Frame {
+            self.pass(vec![key_event(key, true, false), key_event(key, false, false)])
+        }
+
+        fn commands(&mut self) -> Vec<String> {
+            self.sent
+                .try_iter()
+                .filter_map(|m| if let crate::audio::Msg::Cmd(c) = m { Some(format!("{c:?}")) } else { None })
+                .collect()
+        }
+
+        fn set_devices(&mut self, devices: Vec<DeviceInfo>) {
+            self.snap.outputs = std::sync::Arc::new(devices);
+            self.snap.inputs = self.snap.outputs.clone();
+        }
+
+        /// (list open, trigger focused, highlighted option)
+        fn status(&self, frame: &Frame) -> (bool, bool, String) {
+            let trigger = frame.widgets.iter().find(|w| w.name == self.name).expect("picker");
+            let active = frame.widgets.iter().find(|w| w.active).map_or("-".into(), |w| w.name.clone());
+            (trigger.expanded == Some(true), trigger.focused, active)
+        }
+
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) -> Frame {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.pass(vec![egui::Event::PointerMoved(from)]);
+            self.pass(vec![button(from, true)]);
+            self.pass(vec![egui::Event::PointerMoved(to)]);
+            self.pass(vec![button(to, false)])
+        }
+    }
+
+    fn widget<'a>(frame: &'a Frame, name: &str) -> &'a crate::ui::test_support::Widget {
+        frame.widgets.iter().find(|w| w.name == name).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn picker_keys_move_only_the_highlight() {
+        for name in PICKERS {
+            let mut p = Picker::new(name);
+            let first = if name == PICKERS[2] { "System default" } else { "Alpha" };
+            let frame = p.key(Key::Enter);
+            assert_eq!(p.status(&frame), (true, true, "Bravo".into()));
+            for (key, want) in [
+                (Key::ArrowDown, "Charlie"),
+                (Key::ArrowDown, "Delta"),
+                (Key::ArrowDown, "Delta"),
+                (Key::Home, first),
+                (Key::ArrowUp, first),
+                (Key::End, "Delta"),
+                (Key::ArrowUp, "Charlie"),
+                (Key::ArrowLeft, "Charlie"),
+                (Key::ArrowRight, "Charlie"),
+            ] {
+                let frame = p.key(key);
+                assert_eq!(p.status(&frame), (true, true, want.into()), "{name}: {key:?}");
+            }
+            assert!(p.commands().is_empty(), "{name}: moving must not send anything");
+            let frame = p.key(Key::Enter);
+            assert_eq!(p.status(&frame), (false, true, "-".into()));
+            let sent = p.commands();
+            assert!(sent.len() == 1 && sent[0].contains("id-Charlie") && !sent[0].contains("Volume"), "{sent:?}");
+        }
+    }
+
+    #[test]
+    fn picker_keyboard_navigation_wins_over_batched_hover() {
+        for name in PICKERS {
+            let mut p = Picker::new(name);
+            let frame = p.key(Key::Enter);
+            let bravo = widget(&frame, "Bravo").bounds.unwrap().center();
+            let frame = p.pass(vec![
+                egui::Event::PointerMoved(bravo),
+                key_event(Key::End, true, false),
+                key_event(Key::End, false, false),
+            ]);
+            assert_eq!(p.status(&frame).2, "Delta", "{name}: hover cannot retarget keyboard focus");
+            p.key(Key::Enter);
+            let commands = p.commands();
+            assert!(commands.len() == 1 && commands[0].contains("id-Delta"), "{name}: {commands:?}");
+        }
+    }
+
+    #[test]
+    fn picker_disappearing_highlight_does_not_fall_through_to_changed_default() {
+        for name in PICKERS {
+            let mut p = Picker::new(name);
+            p.key(Key::Enter);
+            p.key(Key::ArrowDown);
+            let mut devices = p.snap.outputs.to_vec();
+            devices.retain(|d| d.id != "id-Charlie");
+            for d in &mut devices {
+                d.is_default = d.id == "id-Delta";
+            }
+            p.set_devices(devices);
+            p.snap.apps[1].route = Route::Device("id-Delta".into());
+            let frame = p.pass(vec![]);
+            assert_eq!(p.status(&frame).2, "-", "{name}: disappearance is not user selection");
+            p.key(Key::Enter);
+            assert!(p.commands().is_empty(), "{name}: enter must not fall through");
+        }
+    }
+
+    #[test]
+    fn picker_closes_without_sending() {
+        for name in PICKERS {
+            let mut p = Picker::new(name);
+            p.key(Key::Enter);
+            p.key(Key::End);
+            let frame = p.key(Key::Escape);
+            assert_eq!(p.status(&frame), (false, true, "-".into()), "{name}: Escape restores focus");
+            let frame = p.key(Key::Enter);
+            assert_eq!(p.status(&frame).2, "Bravo", "{name}: reopening starts at the current choice");
+            p.key(Key::Enter);
+            p.key(Key::Enter);
+            p.key(Key::End);
+            let frame = p.key(Key::Tab);
+            let (open, focused, _) = p.status(&frame);
+            assert!(!open && !focused, "{name}: Tab closes and moves on");
+            assert!(p.commands().is_empty(), "{name}: the current choice, Escape and Tab send nothing");
+        }
+    }
+
+    #[test]
+    fn picker_ignores_a_held_enter() {
+        let mut p = Picker::new(PICKERS[0]);
+        p.pass(vec![key_event(Key::Enter, true, false)]);
+        for _ in 0..4 {
+            let frame = p.pass(vec![key_event(Key::Enter, true, true)]);
+            assert!(p.status(&frame).0, "a held key must not pick");
+        }
+        p.pass(vec![key_event(Key::Enter, false, false)]);
+        p.key(Key::End);
+        p.pass(vec![key_event(Key::Enter, true, false)]);
+        for _ in 0..4 {
+            let frame = p.pass(vec![key_event(Key::Enter, true, true)]);
+            assert!(!p.status(&frame).0, "a held key must not reopen");
+        }
+        assert_eq!(p.commands().len(), 1);
+    }
+
+    #[test]
+    fn picker_never_retargets_when_devices_change() {
+        for name in PICKERS {
+            let on_charlie = || {
+                let mut p = Picker::new(name);
+                p.key(Key::Enter);
+                p.key(Key::ArrowDown);
+                p
+            };
+            // Another device disappears and the rest are reordered.
+            let mut p = on_charlie();
+            let mut devices = p.snap.outputs.to_vec();
+            devices.remove(0);
+            devices.reverse();
+            p.set_devices(devices);
+            let frame = p.pass(vec![]);
+            assert_eq!(p.status(&frame).2, "Charlie");
+            p.key(Key::Enter);
+            assert!(p.commands().concat().contains("id-Charlie"));
+
+            // The highlighted device disappears in the pass that delivers Enter.
+            let mut p = on_charlie();
+            let devices = p.snap.outputs.iter().filter(|d| d.id != "id-Charlie").cloned().collect();
+            p.set_devices(devices);
+            p.key(Key::Enter);
+            assert!(p.commands().is_empty(), "{name}: Enter must not fall through to a neighbour");
+
+            // Switching becomes unavailable.
+            let mut p = on_charlie();
+            p.snap.can_switch_default = false;
+            p.snap.can_route_apps = false;
+            let frame = p.pass(vec![]);
+            assert!(!p.status(&frame).0 && !frame.widgets.iter().any(|w| w.name == "Charlie"));
+        }
+        // The saved device is gone: nothing is highlighted, so Enter picks nothing.
+        let mut p = Picker::new(PICKERS[2]);
+        p.snap.apps[1].route = Route::Device("id-Gone".into());
+        let frame = p.key(Key::Enter);
+        assert_eq!(p.status(&frame).2, "-");
+        p.key(Key::Enter);
+        assert!(p.commands().is_empty());
+    }
+
+    #[test]
+    fn picker_first_open_blocks_wheel_without_settling_frames() {
+        use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase, accesskit::Role};
+        for name in PICKERS {
+            let (mut closed, mut open) = (Picker::new(name), Picker::new(name));
+            let frame = open.frames(vec![key_event(Key::Enter, true, false), key_event(Key::Enter, false, false)], 1);
+            assert!(open.status(&frame).0, "{name}");
+            let list = frame
+                .widgets
+                .iter()
+                .filter(|w| w.role == Role::ListBoxOption)
+                .filter_map(|w| w.bounds)
+                .fold(egui::Rect::NOTHING, |a, b| a | b)
+                .expand(12.0);
+            let slider = frame
+                .widgets
+                .iter()
+                .filter(|w| w.role == Role::Slider)
+                .filter_map(|w| w.bounds)
+                .find(|bounds| bounds.bottom() < 600.0 && !list.intersects(*bounds))
+                .expect("visible background slider");
+            let pos = slider.center();
+            let wheel = || {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0.0, 1.0),
+                        phase: TouchPhase::Move,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            closed.frames(wheel(), 1);
+            assert!(!closed.commands().is_empty(), "{name}: closed control must actually respond");
+            open.frames(wheel(), 1);
+            assert!(open.commands().is_empty(), "{name}: wheel escaped on the first frame");
+        }
+    }
+
+    #[test]
+    fn picker_blocks_background_input_until_closed() {
+        use egui::accesskit::Role;
+        for name in PICKERS {
+            let (mut closed, mut open) = (Picker::new(name), Picker::new(name));
+            let frame = open.key(Key::Enter);
+            let list = frame
+                .widgets
+                .iter()
+                .filter(|w| w.role == Role::ListBoxOption)
+                .filter_map(|w| w.bounds)
+                .fold(egui::Rect::NOTHING, |a, b| a | b)
+                .expand(10.0);
+            let sliders: Vec<_> = frame
+                .widgets
+                .iter()
+                .filter(|w| w.role == Role::Slider)
+                .filter_map(|w| Some((w.name.clone(), w.bounds?)))
+                .filter(|(_, b)| b.bottom() < 600.0 && !list.intersects(*b))
+                .collect();
+            assert!(!sliders.is_empty());
+            let at = |b: &egui::Rect, k: f32| egui::pos2(b.left() + k * b.width(), b.center().y);
+            for (slider, b) in &sliders {
+                for p in [&mut closed, &mut open] {
+                    p.pass(vec![egui::Event::PointerMoved(at(b, 0.8))]);
+                    p.pass(vec![egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(0.0, 1.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                assert!(!closed.commands().is_empty(), "{name}: {slider} should react while the list is closed");
+                assert!(open.commands().is_empty(), "{name}: wheel reached {slider} behind the list");
+            }
+            let (slider, b) = sliders.last().unwrap();
+            let frame = open.drag(at(b, 0.7), at(b, 0.8));
+            assert!(!open.status(&frame).0 && open.commands().is_empty(), "{name}: outside press only dismisses");
+            open.drag(at(b, 0.4), at(b, 0.5));
+            assert!(!open.commands().is_empty(), "{name}: {slider} works again on the next press");
+        }
+    }
+
+    #[test]
+    fn picker_pointer_and_screen_reader_clicks_pick_once() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        for name in PICKERS {
+            let mut p = Picker::new(name);
+            let trigger = widget(&p.pass(vec![]), name).bounds.unwrap().center();
+            let frame = p.drag(trigger, trigger);
+            assert!(p.status(&frame).0);
+            let delta = widget(&frame, "Delta").bounds.unwrap().center();
+            let frame = p.drag(delta, delta);
+            assert!(!p.status(&frame).0);
+            let sent = p.commands();
+            assert!(sent.len() == 1 && sent[0].contains("id-Delta"), "{name}: {sent:?}");
+
+            let mut p = Picker::new(name);
+            let target_node = widget(&p.key(Key::Enter), "Charlie").node;
+            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node, data: None };
+            let frame = p.pass(vec![egui::Event::AccessKitActionRequest(request)]);
+            assert_eq!(p.status(&frame), (false, true, "-".into()), "{name}: closes and restores focus");
+            let sent = p.commands();
+            assert!(sent.len() == 1 && sent[0].contains("id-Charlie"), "{name}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn picker_exposes_a_list_to_screen_readers() {
+        use egui::accesskit::Role;
+        for name in PICKERS {
+            let mut p = Picker::new(name);
+            let closed = p.pass(vec![]);
+            assert_eq!(widget(&closed, name).expanded, Some(false));
+            let frame = p.key(Key::Enter);
+            let trigger = widget(&frame, name);
+            assert_eq!((trigger.role, trigger.value.as_deref()), (Role::ComboBox, Some("Bravo")));
+            assert_eq!(frame.widgets.iter().filter(|w| w.role == Role::ListBox).count(), 1);
+            let options: Vec<_> = frame.widgets.iter().filter(|w| w.role == Role::ListBoxOption).collect();
+            assert_eq!(options.len(), if name == PICKERS[2] { 5 } else { 4 });
+            for option in options {
+                assert_eq!(option.selected, Some(option.name == "Bravo"), "{name}: {}", option.name);
+            }
+        }
+    }
+
+    #[test]
+    fn default_output_switch_does_not_send_a_volume_command_to_replacement() {
+        use crate::audio::Msg;
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        let harness = Harness::new(Density::Comfortable);
+        let look = harness.look;
+        let (audio, commands) = AudioHandle::detached_recording();
+        let (mut settings, mut icons, mut state) =
+            (Settings::default(), IconService::detached(), MixerState::default());
+        let mut snap = snapshot();
+        snap.output = Some(endpoint("out-a", LONG_DEVICE, 0.3));
+        let meters = Meters::default();
+        let mut render = |snap: &AudioSnapshot, events| {
+            harness.run_with_events(450.0, 560.0, events, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            })
+        };
+        let frame = render(&snap, vec![]);
+        let slider = frame.widgets.iter().find(|w| w.name == format!("{LONG_DEVICE} volume")).unwrap();
+        let rect = slider.bounds.unwrap();
+        let x = |p: f32| pos2(rect.left() + 8.0 + p * (rect.width() - 16.0), rect.center().y);
+        let btn = |p, pressed| Event::PointerButton {
+            pos: x(p),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(&snap, vec![Event::PointerMoved(x(0.50))]);
+        render(&snap, vec![btn(0.50, true)]);
+        render(&snap, vec![Event::PointerMoved(x(0.55))]);
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            sent.iter().any(|msg| matches!(
+                msg, Msg::Cmd(Command::SetDeviceVolume { id, volume }) if id == "out-a" && (*volume - 0.55).abs() < 0.01
+            )),
+            "the initial drag never reached A: {sent:?}"
+        );
+        snap.output = Some(endpoint("out-b", LONG_DEVICE, 0.7));
+        let frame = render(&snap, vec![]);
+        let slider = frame.widgets.iter().find(|w| w.name == format!("{LONG_DEVICE} volume")).unwrap();
+        assert!(!slider.focused);
+        assert_eq!(slider.numeric_value, Some(70.0));
+        render(&snap, vec![Event::PointerMoved(x(0.90))]);
+        render(&snap, vec![btn(0.90, false)]);
+        assert!(!commands.try_iter().any(|msg| matches!(
+            msg, Msg::Cmd(Command::SetDeviceVolume { id, .. }) if id == "out-b"
+        )));
+        render(&snap, vec![Event::PointerMoved(x(0.40))]);
+        render(&snap, vec![btn(0.40, true)]);
+        let received: Vec<_> = commands
+            .try_iter()
+            .filter_map(|msg| match msg {
+                Msg::Cmd(Command::SetDeviceVolume { id, volume }) => Some((id, volume)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(received.len(), 1, "{received:?}");
+        assert_eq!(received[0].0, "out-b");
+        assert!((received[0].1 - 0.40).abs() < 0.01);
     }
 
     #[test]

@@ -321,17 +321,24 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-pub fn scroll_on_focus(response: Response) -> Response {
+fn reveal_focused_control(response: &Response) {
     if response.gained_focus() {
-        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+        // Only keyboard traversal glides; explicit focus and pointer-driven reveals stay immediate.
+        if response.ctx.input(|i| i.key_pressed(egui::Key::Tab)) {
+            response.scroll_to_me(None);
+        } else {
+            response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+        }
     }
+}
+
+pub fn scroll_on_focus(response: Response) -> Response {
+    reveal_focused_control(&response);
     response
 }
 
 pub fn focus_ring(ui: &Ui, rect: Rect, response: &Response, p: &Palette, radius: u8) {
-    if response.gained_focus() {
-        response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
-    }
+    reveal_focused_control(response);
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(2.0),
@@ -340,6 +347,214 @@ pub fn focus_ring(ui: &Ui, rect: Rect, response: &Response, p: &Palette, radius:
             StrokeKind::Outside,
         );
     }
+}
+
+/// An admitted drag is tied to the visible control and to consecutive egui passes.
+#[derive(Clone, Copy)]
+struct SliderPress {
+    id: egui::Id,
+    offset: f32,
+    last_x: f32,
+    pass: u64,
+    track: Rect,
+    scale: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SliderClick {
+    id: egui::Id,
+    at: f64,
+    pass: u64,
+}
+
+fn slider_gesture_id() -> egui::Id {
+    egui::Id::new("native-volume-slider-gesture")
+}
+
+pub(crate) fn cancel_slider_gesture(ctx: &egui::Context) {
+    let id = slider_gesture_id();
+    let owner = ctx.data_mut(|d| {
+        let owner = d.get_temp::<SliderPress>(id).map(|press| press.id);
+        d.remove::<SliderPress>(id);
+        d.remove::<SliderClick>(id);
+        owner
+    });
+    if owner.is_some() && ctx.dragged_id() == owner {
+        ctx.stop_dragging();
+    }
+}
+
+pub struct SliderResponse {
+    pub response: Response,
+    pub holding: bool,
+    pub reset: bool,
+}
+
+impl std::ops::Deref for SliderResponse {
+    type Target = Response;
+
+    fn deref(&self) -> &Response {
+        &self.response
+    }
+}
+
+fn finish_slider_press(ui: &Ui, response: &Response, at: Pos2, pass: u64, now: f64) -> bool {
+    use egui::PointerButton;
+    let key = slider_gesture_id();
+    let clicked = response.interact_rect.contains(at) && response.clicked_by(PointerButton::Primary);
+    let double_clicked = response.double_clicked_by(PointerButton::Primary);
+    ui.ctx().data_mut(|d| {
+        d.remove::<SliderPress>(key);
+        if clicked {
+            let reset = double_clicked
+                && d.get_temp::<SliderClick>(key)
+                    .is_some_and(|previous| previous.id == response.id && (0.0..=0.3).contains(&(now - previous.at)));
+            d.insert_temp(key, SliderClick { id: response.id, at: now, pass });
+            reset
+        } else {
+            d.remove::<SliderClick>(key);
+            false
+        }
+    })
+}
+
+fn slider_pointer(ui: &Ui, response: &Response, track: Rect, thumb_x: f32, enabled: bool) -> (Option<f32>, bool, bool) {
+    use egui::{Event, PointerButton};
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let scale = ctx.pixels_per_point();
+    let key = slider_gesture_id();
+    let (pressed, released_at, old_release, handoff, interrupted, pos, down, now) = ui.input(|i| {
+        let mut pressed = None;
+        let mut released_at = None;
+        let mut old_release = None;
+        let mut handoff = false;
+        let mut interrupted = !i.focused
+            || [PointerButton::Secondary, PointerButton::Middle, PointerButton::Extra1, PointerButton::Extra2]
+                .into_iter()
+                .any(|button| i.pointer.button_down(button));
+        for event in &i.events {
+            match event {
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                    handoff |= released_at.take().is_some();
+                    pressed = Some(*pos);
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    // Only an up before the first fresh down can end the old drag.
+                    if pressed.is_none() && old_release.is_none() {
+                        old_release = Some(*pos);
+                    }
+                    released_at = Some(*pos);
+                }
+                Event::PointerButton { pressed: true, .. }
+                | Event::WindowFocused(false)
+                | Event::Key { key: Key::Escape | Key::Tab, pressed: true, .. } => interrupted = true,
+                _ => {}
+            }
+        }
+        (
+            pressed,
+            released_at,
+            old_release,
+            handoff,
+            interrupted,
+            i.pointer.latest_pos(),
+            i.pointer.primary_down(),
+            i.time,
+        )
+    });
+    let id = response.id;
+    let mut active = ctx.data(|d| d.get_temp::<SliderPress>(key)).filter(|p| p.id == id);
+    let admitted = enabled && !interrupted;
+    let focused = response.has_focus();
+    // Captured mouse motion can follow CursorLeft in the same pass; touch also
+    // emits PointerGone after release. An absent position without a release
+    // really does end the gesture. Vertical scroll cannot change the value rail.
+    if active.is_some_and(|p| {
+        !admitted
+            || (!focused && !(handoff && old_release.is_some()))
+            || (pos.is_none() && released_at.is_none() && old_release.is_none())
+            || pass > p.pass + 1
+            || (!down && released_at.is_none() && old_release.is_none())
+            || track.x_range() != p.track.x_range()
+            || scale != p.scale
+    }) {
+        cancel_slider_gesture(ctx);
+        active = None;
+    }
+    ctx.data_mut(|d| {
+        if let Some(mut click) = d.get_temp::<SliderClick>(key).filter(|click| click.id == id) {
+            if !admitted
+                || (!focused && !(handoff && active.is_some() && old_release.is_some()))
+                || pass > click.pass + 1
+            {
+                d.remove::<SliderClick>(key);
+            } else {
+                click.pass = pass;
+                d.insert_temp(key, click);
+            }
+        }
+    });
+
+    let mut changed_x = None;
+    let mut reset = false;
+    if let (Some(old), Some(at)) = (active, old_release.filter(|_| pressed.is_some())) {
+        // Finish the existing gesture at its own up-event, never the next
+        // control's press or hover position.
+        if at.x != old.last_x {
+            changed_x = Some(at.x - old.offset);
+        }
+        reset = finish_slider_press(ui, response, at, pass, now);
+        active = None;
+    } else if pressed.is_some() && active.is_some() {
+        // A fresh down with no observed release (e.g. lost OS capture) cannot
+        // continue the old drag.
+        cancel_slider_gesture(ctx);
+        active = None;
+    }
+
+    if let Some(press) = pressed
+        && admitted
+        && response.interact_rect.contains(press)
+        && (response.is_pointer_button_down_on()
+            || (released_at.is_some_and(|at| response.interact_rect.contains(at))
+                && response.clicked_by(PointerButton::Primary))
+            || (handoff
+                && response.contains_pointer()
+                && (down || released_at.is_some_and(|at| pos == Some(at) && response.interact_rect.contains(at)))))
+    {
+        let on_thumb = ((press.x - thumb_x).powi(2) + (press.y - track.center().y).powi(2)) <= 9.0_f32.powi(2);
+        if !on_thumb {
+            changed_x = Some(press.x);
+        }
+        reset = false;
+        active = Some(SliderPress {
+            id,
+            offset: if on_thumb { press.x - thumb_x } else { 0.0 },
+            last_x: press.x,
+            pass,
+            track,
+            scale,
+        });
+        response.request_focus();
+    }
+
+    if let Some(mut drag) = active {
+        if let Some(pos) = released_at.or(pos)
+            && pos.x != drag.last_x
+        {
+            changed_x = Some(pos.x - drag.offset);
+            drag.last_x = pos.x;
+        }
+        drag.pass = pass;
+        if let Some(at) = released_at {
+            reset = finish_slider_press(ui, response, at, pass, now);
+            active = None;
+        } else {
+            ctx.data_mut(|d| d.insert_temp(key, drag));
+        }
+    }
+    (changed_x, active.is_some(), reset)
 }
 
 /// A slider over `min..=max`, filled from `origin` (0 for volume, centre for balance).
@@ -357,6 +572,7 @@ pub struct Slider<'a> {
     pub width: f32,
     /// Value change per mouse-wheel notch.
     pub wheel_step: f32,
+    pub(crate) target: Option<egui::Id>,
 }
 
 impl<'a> Slider<'a> {
@@ -372,6 +588,7 @@ impl<'a> Slider<'a> {
             meter: None,
             width,
             wheel_step: 0.02,
+            target: None,
         }
     }
 
@@ -387,6 +604,7 @@ impl<'a> Slider<'a> {
             meter: None,
             width,
             wheel_step: 0.04,
+            target: None,
         }
     }
 
@@ -395,9 +613,17 @@ impl<'a> Slider<'a> {
         Self { wheel_step: f32::from(percent.clamp(1, 20)) / 100.0, ..self }
     }
 
-    pub fn show(self, ui: &mut Ui, p: &Palette) -> Response {
+    /// Adds stable identity for controls moving through a reused Mixer row.
+    pub fn for_target(mut self, target: impl egui::AsId) -> Self {
+        self.target = Some(egui::Id::new(target));
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui, p: &Palette) -> SliderResponse {
         let height = 26.0;
-        let (rect, mut response) = ui.allocate_exact_size(vec2(self.width.max(60.0), height), Sense::click_and_drag());
+        let (auto_id, rect) = ui.allocate_space(vec2(self.width.max(60.0), height));
+        let id = self.target.map_or(auto_id, |target| ui.make_persistent_id(("slider", target)));
+        let mut response = ui.interact(rect, id, Sense::click_and_drag());
         let enabled = ui.is_enabled();
         let span = self.max - self.min;
         let small = span / 100.0;
@@ -407,20 +633,16 @@ impl<'a> Slider<'a> {
 
         let old = *self.value;
         let mut new = old;
+        let (pointer_x, holding, reset) = slider_pointer(ui, &response, track, to_x(old), enabled);
         if enabled {
-            if let Some(pos) = response.interact_pointer_pos()
-                && (response.is_pointer_button_down_on() || response.dragged())
-            {
-                new = self.min + ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0) * span;
+            if let Some(x) = pointer_x {
+                new = self.min + ((x - track.left()) / track.width()).clamp(0.0, 1.0) * span;
                 if self.min < 0.0 && new.abs() < 0.03 {
                     new = 0.0;
                 }
-                if !response.has_focus() {
-                    response.request_focus();
-                }
             }
-            if self.min == 0.0 && response.double_clicked() {
-                new = self.max;
+            if reset {
+                new = if self.min == 0.0 { self.max } else { self.origin };
             }
             if response.has_focus() {
                 ui.memory_mut(|m| {
@@ -524,7 +746,7 @@ impl<'a> Slider<'a> {
         }
         let hot = ui.ctx().animate_bool_with_time_and_easing(
             response.id.with("hot"),
-            response.hovered() || response.dragged() || response.has_focus(),
+            response.hovered() || holding || response.has_focus(),
             ui.style().animation_time,
             theme::ease,
         );
@@ -560,7 +782,7 @@ impl<'a> Slider<'a> {
                 b.add_action(Action::Decrement);
             }
         });
-        response
+        SliderResponse { response, holding, reset }
     }
 }
 
@@ -610,6 +832,165 @@ pub fn icon_button(ui: &mut Ui, look: &Look, symbol: Symbol, label: &str, emphas
     let label_owned = label.to_string();
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &label_owned));
     response.on_hover_text(label)
+}
+
+pub struct PickerItem<T> {
+    /// Stable identity (a device ID), never a list position.
+    pub value: T,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// A combo box whose list is driven from the trigger: the trigger keeps keyboard focus, the
+/// highlight is a stable item ID, and only Enter, Space or a click returns a choice.
+pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
+    ui: &mut Ui,
+    look: &Look,
+    salt: egui::Id,
+    name: &str,
+    width: f32,
+    text: egui::RichText,
+    items: &[PickerItem<T>],
+) -> (Response, Option<T>) {
+    use egui::{Event, Popup, accesskit};
+    let ctx = ui.ctx().clone();
+    let button = ui.make_persistent_id(egui::IdSalt::new(salt));
+    let popup = button.with("popup");
+    let cursor_key = button.with("highlight");
+    let item_id = |item: &PickerItem<T>| button.with(("option", &item.value));
+    let selected = || items.iter().find(|i| i.selected).map(item_id);
+    let was_open = egui::ComboBox::is_open(&ctx, button);
+    let mut open = was_open;
+    if open && (!ui.is_enabled() || items.is_empty()) {
+        Popup::close_id(&ctx, popup);
+        open = false;
+    }
+    // While the list is open the trigger owns the keyboard, however it was opened.
+    if open && !ctx.memory(|m| m.has_focus(button)) {
+        ctx.memory_mut(|m| m.request_focus(button));
+    }
+    let before = ctx.data(|d| d.get_temp::<egui::Id>(cursor_key));
+    // Only a fresh list starts at the current device. If a highlighted device
+    // disappears, leave that ID unmatched until an explicit navigation or click.
+    let mut cursor = before.or_else(selected);
+    let mut picked = None;
+    if ctx.memory(|m| m.has_focus(button)) {
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key { key, pressed: true, repeat, .. } = event else { return true };
+                let at = cursor.and_then(|c| items.iter().position(|i| item_id(i) == c));
+                let last = items.len().saturating_sub(1);
+                match key {
+                    // A held key must neither pick nor reopen.
+                    Key::Enter | Key::Space if *repeat => return false,
+                    _ if !open => return true,
+                    Key::Enter | Key::Space => {
+                        picked = at.map(|i| items[i].value.clone());
+                        open = false;
+                    }
+                    Key::ArrowDown => cursor = items.get(at.map_or(0, |i| (i + 1).min(last))).map(item_id),
+                    Key::ArrowUp => cursor = items.get(at.map_or(last, |i| i.saturating_sub(1))).map(item_id),
+                    Key::Home => cursor = items.first().map(item_id),
+                    Key::End => cursor = items.last().map(item_id),
+                    Key::Escape | Key::Tab => {
+                        open = false;
+                        return true;
+                    }
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if was_open && !open {
+            Popup::close_id(&ctx, popup);
+        }
+    }
+    let moved = cursor != before;
+    let mut active = None;
+    let response = egui::ComboBox::from_id_salt(salt)
+        .width(width)
+        .truncate()
+        .icon(|ui, rect, visuals, _open| paint_symbol(ui.painter(), rect, Symbol::ChevronDown, visuals.fg_stroke.color))
+        .selected_text(text)
+        .show_ui(ui, |ui| {
+            ui.ctx().accesskit_node_builder(ui.unique_id(), |n| n.set_role(accesskit::Role::ListBox));
+            for item in items {
+                let id = item_id(item);
+                // Not focusable: the trigger keeps focus and points at the active option.
+                let r = ui
+                    .push_id(id, |ui| {
+                        ui.add(egui::Button::selectable(item.selected, item.label.as_str()).sense(Sense::CLICK))
+                    })
+                    .inner;
+                ui.ctx().accesskit_node_builder(r.id, |n| {
+                    n.set_role(accesskit::Role::ListBoxOption);
+                    n.clear_toggled();
+                    n.set_selected(item.selected);
+                });
+                if r.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                    cursor = Some(id);
+                }
+                if cursor == Some(id) {
+                    active = Some(r.id);
+                    ui.painter().rect_stroke(
+                        r.rect,
+                        CornerRadius::same(look.m.radius_inner),
+                        Stroke::new(2.0, look.p.focus),
+                        StrokeKind::Inside,
+                    );
+                    if moved {
+                        r.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                    }
+                }
+                if r.clicked() {
+                    picked = Some(item.value.clone());
+                }
+            }
+        })
+        .response;
+    if picked.is_some() {
+        Popup::close_id(&ctx, popup);
+    }
+    let open = egui::ComboBox::is_open(&ctx, button);
+    if open {
+        if let Some(c) = cursor {
+            ctx.data_mut(|d| d.insert_temp(cursor_key, c));
+        }
+        ctx.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                button,
+                EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default() },
+            );
+        });
+        // A newly created Area is non-interactive for its sizing pass. Settle it
+        // before showing the open list so the next input cannot reach a slider.
+        if !was_open {
+            ctx.request_discard("device picker opened");
+        }
+        // Swallows the pointer and wheel everywhere outside the list until it closes.
+        let shield = egui::Area::new(button.with("shield"))
+            .order(egui::Order::Middle)
+            .fixed_pos(ctx.content_rect().min)
+            .fade_in(false)
+            .show(&ctx, |ui| ui.allocate_rect(ctx.content_rect(), Sense::CLICK | Sense::DRAG))
+            .inner;
+        // egui closes a list on a click only, so a drag that starts outside needs its own exit.
+        if shield.drag_stopped() {
+            Popup::close_id(&ctx, popup);
+            ctx.request_repaint();
+        }
+    } else {
+        ctx.data_mut(|d| d.remove::<egui::Id>(cursor_key));
+    }
+    ctx.accesskit_node_builder(response.id, |n| {
+        n.set_label(name);
+        n.set_has_popup(accesskit::HasPopup::Listbox);
+        n.set_expanded(open);
+        if let Some(active) = active.filter(|_| open) {
+            n.set_active_descendant(active.accesskit_id());
+        }
+    });
+    (response, picked)
 }
 
 /// A full-width settings row with a label (and optional description) and a switch.

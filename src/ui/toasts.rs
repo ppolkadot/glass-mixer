@@ -59,6 +59,14 @@ pub fn push_toast(toasts: &mut Vec<Toast>, level: NoticeLevel, text: String) {
     }
 }
 
+fn notice_accent(level: NoticeLevel, p: theme::Palette) -> Color32 {
+    match level {
+        NoticeLevel::Info => p.accent,
+        NoticeLevel::Warning => p.warning,
+        NoticeLevel::Error => p.danger,
+    }
+}
+
 pub fn draw_toasts(ui: &mut egui::Ui, toasts: &mut Vec<Toast>, look: &Look) {
     let now = Instant::now();
     // Toasts queued during `ui` start counting down here.
@@ -81,11 +89,7 @@ pub fn draw_toasts(ui: &mut egui::Ui, toasts: &mut Vec<Toast>, look: &Look) {
         .show(ui.ctx(), |ui| {
             ui.set_max_width(360.0);
             for (i, t) in toasts.iter().enumerate() {
-                let accent = match t.level {
-                    NoticeLevel::Info => p.accent,
-                    NoticeLevel::Warning => Color32::from_rgb(0xf5, 0x9e, 0x0b),
-                    NoticeLevel::Error => p.danger,
-                };
+                let accent = notice_accent(t.level, p);
                 let prefix = match t.level {
                     NoticeLevel::Info => "",
                     NoticeLevel::Warning => "Warning: ",
@@ -133,6 +137,29 @@ pub fn draw_toasts(ui: &mut egui::Ui, toasts: &mut Vec<Toast>, look: &Look) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Color32;
+
+    #[test]
+    fn warning_border_has_contrast_on_every_toast_surface() {
+        fn luminance(c: Color32) -> f64 {
+            let linear = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        }
+        for dark in [false, true] {
+            for glass in [false, true] {
+                for high_contrast in [false, true] {
+                    let p = theme::palette(dark, glass, crate::settings::Accent::Violet, high_contrast);
+                    let a = luminance(notice_accent(NoticeLevel::Warning, p));
+                    let b = luminance(p.surface_strong);
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 3.0, "dark={dark}, glass={glass}, high_contrast={high_contrast}: {ratio:.2}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn hidden_toast_time_is_frozen_and_restarts_when_first_shown() {
