@@ -29,6 +29,25 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// The visual style of the interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Style {
+    #[default]
+    Classic,
+    /// Stored as `liquid_glass` permanently; the id never follows the display name.
+    LiquidGlass,
+}
+
+impl Style {
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::Classic => "Classic",
+            Style::LiquidGlass => "Melted Glass",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backdrop {
@@ -50,11 +69,33 @@ pub enum Accent {
     Amber,
     Coral,
     Pink,
+    Black,
+    White,
+    Graphite,
+    Sand,
+    Sky,
+    Lime,
+    Orange,
 }
 
 impl Accent {
-    pub const ALL: [Accent; 7] =
-        [Accent::Violet, Accent::Blue, Accent::Teal, Accent::Green, Accent::Amber, Accent::Coral, Accent::Pink];
+    /// In display order. The names are stored in settings, so entries are only ever added.
+    pub const ALL: [Accent; 14] = [
+        Accent::Violet,
+        Accent::Blue,
+        Accent::Teal,
+        Accent::Green,
+        Accent::Amber,
+        Accent::Coral,
+        Accent::Pink,
+        Accent::Black,
+        Accent::White,
+        Accent::Graphite,
+        Accent::Sand,
+        Accent::Sky,
+        Accent::Lime,
+        Accent::Orange,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -65,6 +106,13 @@ impl Accent {
             Accent::Amber => "Amber",
             Accent::Coral => "Coral",
             Accent::Pink => "Pink",
+            Accent::Black => "Black",
+            Accent::White => "White",
+            Accent::Graphite => "Graphite",
+            Accent::Sand => "Sand",
+            Accent::Sky => "Sky",
+            Accent::Lime => "Lime",
+            Accent::Orange => "Orange",
         }
     }
 }
@@ -193,6 +241,11 @@ pub struct Settings {
     pub version: u32,
     #[serde(deserialize_with = "lenient")]
     pub theme: ThemeMode,
+    #[serde(deserialize_with = "lenient")]
+    pub style: Style,
+    /// Refraction in the app's own controls while the Glass effect is active. On unless turned off.
+    #[serde(deserialize_with = "lenient_true")]
+    pub beta_refraction: bool,
     #[serde(deserialize_with = "lenient_true")]
     pub glass: bool,
     #[serde(deserialize_with = "lenient")]
@@ -252,6 +305,8 @@ impl Default for Settings {
         Self {
             version: SETTINGS_VERSION,
             theme: ThemeMode::System,
+            style: Style::Classic,
+            beta_refraction: true,
             glass: true,
             backdrop: Backdrop::Acrylic,
             accent: Accent::Violet,
@@ -281,6 +336,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Drops stray appearance keys from the unknown fields, so that none can be written twice.
+    pub(crate) fn strip_extra_appearance(&mut self) {
+        self.extra.remove("style");
+        self.extra.remove("beta_refraction");
+    }
+
     pub(crate) fn limit_extra(&mut self) -> bool {
         const MAX_EXTRA_BYTES: usize = 64 * 1024;
         if serde_json::to_vec(&self.extra).is_ok_and(|bytes| bytes.len() > MAX_EXTRA_BYTES) {
@@ -736,6 +797,7 @@ impl SettingsStore {
         if to_save.version < SETTINGS_VERSION {
             to_save.version = SETTINGS_VERSION;
         }
+        to_save.strip_extra_appearance();
         let json = serde_json::to_string_pretty(&to_save).map_err(io::Error::other)?;
         write_atomically(&self.path, json.as_bytes())
     }
@@ -1072,6 +1134,21 @@ mod tests {
     }
 
     #[test]
+    fn stored_accent_names_never_change() {
+        let names = Accent::ALL.map(|a| serde_json::to_value(a).unwrap().as_str().unwrap().to_owned());
+        let expected = [
+            "violet", "blue", "teal", "green", "amber", "coral", "pink", "black", "white", "graphite", "sand", "sky",
+            "lime", "orange",
+        ];
+        assert_eq!(names, expected);
+        for (accent, name) in Accent::ALL.into_iter().zip(expected) {
+            assert_eq!(serde_json::from_value::<Accent>(name.into()).unwrap(), accent);
+            assert_eq!(accent.label().to_lowercase(), name);
+        }
+        assert_eq!(Accent::default(), Accent::Violet);
+    }
+
+    #[test]
     fn unknown_values_fall_back_per_field() {
         let dir = temp_dir("lenient");
         fs::write(dir.join("settings.json"), r#"{"accent":"neon","glass":false,"theme":"dark","future_option":42}"#)
@@ -1255,6 +1332,186 @@ mod tests {
         assert_eq!(g.width, MIN_WIDTH);
         assert_eq!(g.height, 4000.0);
         assert!(WindowGeometry { x: f32::NAN, y: 0.0, width: 400.0, height: 400.0 }.sanitized().is_none());
+    }
+
+    /// Settings saved by unmodified 0.8.0 after an edit, including fields it did not know.
+    const ROLLBACK_AFTER_080_EDIT: &str = r#"{
+  "version": 4,
+  "theme": "dark",
+  "glass": true,
+  "backdrop": "acrylic",
+  "accent": "teal",
+  "density": "comfortable",
+  "typeface": "polaris",
+  "start_minimized": false,
+  "close_to_tray": true,
+  "minimize_to_tray": false,
+  "show_inactive_apps": true,
+  "show_meters": true,
+  "hidden_notifications": true,
+  "pinned_apps": [],
+  "presets": [],
+  "hotkeys": [],
+  "hotkey_step": 5,
+  "wheel_step": 2,
+  "pinned_devices": [],
+  "solo": {
+    "keep_percent": 20,
+    "mute": false
+  },
+  "app_names": [],
+  "focus_rules": [],
+  "mic_ducking": {
+    "enabled": false,
+    "threshold_percent": 10,
+    "attack_ms": 150,
+    "release_ms": 1200,
+    "keep_percent": 30,
+    "targets": []
+  },
+  "window": null,
+  "window_position_physical": false,
+  "style": "liquid_glass",
+  "unrelated_future": {
+    "note": "keep",
+    "x": [
+      1,
+      2
+    ]
+  }
+}"#;
+
+    #[test]
+    fn refraction_is_on_by_default_and_an_opt_out_survives_saving_and_an_older_version() {
+        let dir = temp_dir("refraction");
+        let store = SettingsStore::new(&dir);
+        for enabled in [false, true] {
+            let mut s: Settings =
+                serde_json::from_value(serde_json::json!({"version": 4, "beta_refraction": enabled, "future": 7}))
+                    .unwrap();
+            assert!(!s.extra.contains_key("beta_refraction"));
+            s.extra.insert("beta_refraction".into(), (!enabled).into());
+            store.save(&s).unwrap();
+            let raw = fs::read_to_string(store.path()).unwrap();
+            assert_eq!(raw.matches("beta_refraction").count(), 1);
+            // 0.8.0 does not know the key. It carries it along when it saves.
+            #[derive(Serialize, Deserialize)]
+            struct Older {
+                theme: ThemeMode,
+                #[serde(flatten)]
+                extra: serde_json::Map<String, serde_json::Value>,
+            }
+            let mut older: Older = serde_json::from_str(&raw).unwrap();
+            older.theme = ThemeMode::Light;
+            fs::write(store.path(), serde_json::to_string(&older).unwrap()).unwrap();
+            let back = store.load().into_settings();
+            assert_eq!((back.beta_refraction, back.theme), (enabled, ThemeMode::Light));
+            assert_eq!(back.extra["future"], 7);
+        }
+        for raw in [r#"{}"#, r#"{"version":4,"theme":"dark"}"#, r#"{"beta_refraction":null}"#] {
+            assert!(serde_json::from_str::<Settings>(raw).unwrap().beta_refraction, "{raw}");
+        }
+        assert!(serde_json::from_str::<Settings>(r#"{"beta_refraction":true,"beta_refraction":false}"#).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_style_falls_back_to_classic_and_keeps_other_fields() {
+        for text in [
+            r#"{"version":4,"theme":"dark","accent":"teal"}"#,
+            r#"{"version":4,"theme":"dark","accent":"teal","style":"glass"}"#,
+            r#"{"version":4,"theme":"dark","accent":"teal","style":7}"#,
+            r#"{"version":4,"theme":"dark","accent":"teal","style":null}"#,
+            r#"{"version":4,"theme":"dark","accent":"teal","style":{"id":"liquid_glass"}}"#,
+        ] {
+            let s: Settings = serde_json::from_str(text).unwrap();
+            assert_eq!(s.style, Style::Classic, "{text}");
+            assert_eq!((s.theme, s.accent), (ThemeMode::Dark, Accent::Teal), "{text}");
+        }
+    }
+
+    #[test]
+    fn style_round_trips_both_values_with_the_permanent_liquid_glass_id() {
+        assert_eq!(Style::Classic.label(), "Classic");
+        assert_eq!(Style::LiquidGlass.label(), "Melted Glass");
+        let dir = temp_dir("style-roundtrip");
+        let store = SettingsStore::new(&dir);
+        for (style, stored) in [(Style::Classic, "classic"), (Style::LiquidGlass, "liquid_glass")] {
+            let s = Settings { style, ..Settings::default() };
+            store.save(&s).unwrap();
+            let text = fs::read_to_string(store.path()).unwrap();
+            assert!(text.contains(&format!("\"style\": \"{stored}\"")), "{text}");
+            match store.load() {
+                LoadOutcome::Loaded(loaded) => assert_eq!(loaded.style, style),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_fields_survive_load_and_save_together_with_style() {
+        let dir = temp_dir("style-extra");
+        let store = SettingsStore::new(&dir);
+        fs::write(store.path(), r#"{"version":4,"theme":"dark","style":"liquid_glass","future_option":{"x":1}}"#)
+            .unwrap();
+        let outcome = store.load();
+        assert!(outcome.warning().is_none(), "{outcome:?}");
+        let loaded = outcome.into_settings();
+        assert_eq!(loaded.style, Style::LiquidGlass);
+        assert_eq!(loaded.extra.get("future_option"), Some(&serde_json::json!({"x": 1})));
+        store.save(&loaded).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["style"], "liquid_glass");
+        assert_eq!(saved["future_option"], serde_json::json!({"x": 1}));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_real_rollback_fixture_keeps_style_theme_accent_and_unknown_fields() {
+        let dir = temp_dir("rollback-080");
+        let store = SettingsStore::new(&dir);
+        fs::write(store.path(), ROLLBACK_AFTER_080_EDIT).unwrap();
+        let outcome = store.load();
+        assert!(matches!(outcome, LoadOutcome::Loaded(_)), "{outcome:?}");
+        let loaded = outcome.into_settings();
+        assert_eq!(loaded.style, Style::LiquidGlass);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.accent, Accent::Teal);
+        assert_eq!(loaded.extra.get("unrelated_future"), Some(&serde_json::json!({"note": "keep", "x": [1, 2]})));
+        store.save(&loaded).unwrap();
+        let text = fs::read_to_string(store.path()).unwrap();
+        assert_eq!(text.matches("\"style\"").count(), 1, "{text}");
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["style"], "liquid_glass");
+        assert_eq!(saved["unrelated_future"]["note"], "keep");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stray_style_in_extra_is_not_written_twice_on_save() {
+        let dir = temp_dir("extra-style");
+        let store = SettingsStore::new(&dir);
+        let mut settings = Settings { style: Style::LiquidGlass, ..Settings::default() };
+        settings.extra.insert("style".into(), serde_json::Value::String("classic".into()));
+        store.save(&settings).unwrap();
+        let text = fs::read_to_string(store.path()).unwrap();
+        assert_eq!(text.matches("\"style\"").count(), 1, "{text}");
+        assert!(text.contains(r#""style": "liquid_glass""#), "{text}");
+        assert!(!text.contains("classic"), "{text}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_duplicate_style_key_is_recovered_and_original_bytes_are_kept() {
+        let dir = temp_dir("duplicate-style");
+        let store = SettingsStore::new(&dir);
+        let original = br#"{"version":4,"theme":"dark","style":"liquid_glass","style":"classic"}"#;
+        fs::write(store.path(), original).unwrap();
+        let outcome = store.load();
+        assert!(matches!(outcome, LoadOutcome::Recovered { .. }), "{outcome:?}");
+        assert_eq!(fs::read(dir.join("settings.json.bad")).unwrap(), original);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

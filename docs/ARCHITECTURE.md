@@ -156,6 +156,19 @@ fails, nothing is imported. The import is applied at the start of the next frame
 so the usual change handling runs (shortcuts, profiles, fonts, automation
 rules), and the window position of this PC is kept.
 
+## Styles and refractive controls
+
+`ui/theme.rs` resolves the palette for the Classic or Melted Glass style, the
+theme, the accent and the current glass state. `ui/clear_controls.rs` and its
+submodules draw the refraction in the app's own controls. Widgets record their
+standard frame during layout; `Pass::finish` then replaces those frames with
+textures rendered on the CPU from shapes the app drew below them. No framebuffer,
+desktop image, text or icon is read. If glass is not active, the renderer is not
+OpenGL, or a control does not fit the texture budget, the standard frame stays.
+`--optics-preview` runs the window with sample data and without audio, tray,
+shortcuts or settings (`app/preview.rs`). Details, limits and preview options are in
+[REFRACTIVE_CONTROLS.md](REFRACTIVE_CONTROLS.md).
+
 ## Diagnostic report
 
 `diagnostics.rs` builds a plain-text report from the app's own state: versions,
@@ -324,12 +337,12 @@ when the position can be validated on a monitor.
 Typeface setting, and `ui/typography.rs` maps semantic roles (`Role`) to
 points and weights while applying Polaris's `trak` table letter-spacing
 (`polaris_tracking`) via `LayoutJob` when Polaris is active. Salted Flutters
-Polaris (Regular for body copy and notes, Semibold for row names and emphasis,
-Bold for titles) is embedded with `include_bytes!` and `FontData::from_static`,
-so it needs no installation, no file at run time and no extra memory copy. Each
-chain is Polaris, then Segoe UI of the same weight when Windows has it, then
-lighter weights behind it, and finally egui's built-in fonts, so a glyph
-Polaris lacks is drawn by the next font and nothing disappears. The icon font
+Polaris Semibold, the real 600-weight file and never a synthetic bold, draws all
+interface text. It is embedded with `include_bytes!` and `FontData::from_static`,
+so it needs no installation, no file at run time and no extra memory copy. Both
+text chains are Polaris Semibold, then Google Sans SemiBold and Regular, and
+finally egui's built-in fonts, so a glyph Polaris lacks is drawn by the next
+font and nothing disappears. The icon font
 (Segoe Fluent Icons or Segoe MDL2 Assets) is a separate family. The Windows
 typeface leaves Polaris out entirely and zeroes custom tracking. Changing the
 setting reinstalls the fonts once; there is no restart. The font's license

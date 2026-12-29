@@ -1,6 +1,7 @@
 //! The Profiles view: save the current state as a profile, then apply, rename,
 //! duplicate, trim or delete it. Profiles are stored as `presets` in settings.
 
+use super::clear_controls as controls;
 use crate::{
     audio::{
         AudioHandle, AudioSnapshot, Command,
@@ -72,7 +73,7 @@ fn retarget_shortcuts(settings: &mut Settings, old: &str, new: Option<&str>) {
 }
 
 fn named_button(ui: &mut egui::Ui, text: &str, name: &str) -> egui::Response {
-    let response = crate::ui::widgets::scroll_on_focus(ui.button(text));
+    let response = crate::ui::widgets::scroll_on_focus(controls::button(ui, text));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
     response
 }
@@ -115,7 +116,9 @@ fn contents(
     audio: &AudioHandle,
     errors: &mut Vec<String>,
 ) {
-    ui.label(egui::RichText::new("Profiles").font(crate::ui::widgets::semibold(18.0)));
+    let scrim = crate::ui::widgets::Scrim::begin(ui, &look.p);
+    let title = ui.label(egui::RichText::new("Profiles").font(crate::ui::widgets::semibold(18.0)));
+    scrim.end(ui, look, title.rect);
     ui.add_space(look.m.gap);
     let create_card = crate::ui::widgets::card(look).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -157,9 +160,11 @@ fn contents(
         } else {
             None
         };
-        let save = crate::ui::widgets::scroll_on_focus(
-            ui.add_enabled(blocked.is_none(), egui::Button::new("Save current state")),
-        );
+        let save = crate::ui::widgets::scroll_on_focus(controls::add_button(
+            ui,
+            blocked.is_none(),
+            egui::Button::new("Save current state"),
+        ));
         if let Some(reason) = blocked {
             ui.add(egui::Label::new(egui::RichText::new(reason).small().color(look.p.text_muted)).wrap());
         }
@@ -179,11 +184,16 @@ fn contents(
         editor.renaming = None;
     }
     if settings.presets.is_empty() {
-        ui.label(egui::RichText::new("No saved profiles.").small().color(look.p.text_muted));
+        let scrim = crate::ui::widgets::Scrim::begin(ui, &look.p);
+        let empty = ui.label(egui::RichText::new("No saved profiles.").small().color(look.p.text_muted));
+        scrim.end(ui, look, empty.rect);
         return;
     }
 
-    ui.label(egui::RichText::new("Saved profiles").font(crate::ui::widgets::semibold(13.0)).color(look.p.text_muted));
+    let scrim = crate::ui::widgets::Scrim::begin(ui, &look.p);
+    let saved = ui
+        .label(egui::RichText::new("Saved profiles").font(crate::ui::widgets::semibold(13.0)).color(look.p.text_muted));
+    scrim.end(ui, look, saved.rect);
     ui.add_space(4.0);
 
     let mut action = None;
@@ -265,7 +275,7 @@ fn profile_card(
                     if named_button(ui, "Save name", &format!("Save the new name for {name}")).clicked() {
                         *action = Some(Action::Rename(index, draft.clone()));
                     }
-                    cancel = crate::ui::widgets::scroll_on_focus(ui.button("Cancel")).clicked();
+                    cancel = crate::ui::widgets::scroll_on_focus(controls::button(ui, "Cancel")).clicked();
                 });
             }
             _ => {

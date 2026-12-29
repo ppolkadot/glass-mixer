@@ -7,7 +7,8 @@
 //! the display returns to whatever Windows reports.
 
 use super::Look;
-use super::widgets::{self, Slider, Symbol, card, fallback_tile, icon_button, percent_label, semibold};
+use super::clear_controls as controls;
+use super::widgets::{self, Scrim, Slider, Symbol, card, fallback_tile, icon_button, percent_label, semibold};
 use crate::audio::{
     Activity, AppEntry, AppKey, AudioHandle, AudioSnapshot, BalanceState, Command, EndpointState, Flow, Meters, Route,
     ServiceStatus, matches_filter, show_with_idle_filter, to_percent,
@@ -253,7 +254,7 @@ fn header(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) -> bool {
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Glass Mixer keeps retrying.").small().color(look.p.text_muted));
-                if ui.button("Retry now").clicked() {
+                if controls::button(ui, "Retry now").clicked() {
                     cx.audio.send(Command::Refresh);
                 }
             });
@@ -264,10 +265,10 @@ fn header(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) -> bool {
             let name = cx.snap.apps.iter().find(|a| &a.key == solo).map_or("an app", |a| st.display_name(a));
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                widgets::paint_symbol(ui.painter(), icon_rect, Symbol::Headphones { filled: true }, look.p.accent);
+                widgets::paint_symbol(ui.painter(), icon_rect, Symbol::Headphones { filled: true }, look.p.accent_ink);
                 // The button is placed first, so a long name truncates instead of pushing it out.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::scroll_on_focus(ui.small_button("End solo")).clicked() {
+                    if widgets::scroll_on_focus(controls::small_button(ui, "End solo")).clicked() {
                         cx.audio.send(Command::EndSolo);
                     }
                     let text = if cx.settings.solo.mute {
@@ -282,9 +283,9 @@ fn header(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) -> bool {
         if cx.snap.mic_ducking {
             ui.horizontal(|ui| {
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                widgets::paint_symbol(ui.painter(), icon_rect, Symbol::Mic, look.p.accent);
+                widgets::paint_symbol(ui.painter(), icon_rect, Symbol::Mic, look.p.accent_ink);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let off = widgets::scroll_on_focus(ui.small_button("Turn off"));
+                    let off = widgets::scroll_on_focus(controls::small_button(ui, "Turn off"));
                     widgets::set_name(ui, &off, "Turn off microphone ducking");
                     if off.clicked() {
                         cx.settings.mic_ducking.enabled = false;
@@ -515,10 +516,10 @@ fn sound_properties(ui: &mut Ui, cx: &MixerCtx, flow: Flow, ep: &EndpointState) 
         ui.label(RichText::new("Loading sound properties…").small().color(muted));
     }
     ui.horizontal_wrapped(|ui| {
-        if widgets::scroll_on_focus(ui.button("Open Windows sound settings")).clicked() {
+        if widgets::scroll_on_focus(controls::button(ui, "Open Windows sound settings")).clicked() {
             cx.audio.send(Command::OpenSoundSettings);
         }
-        if widgets::scroll_on_focus(ui.button("Open mono audio settings")).clicked() {
+        if widgets::scroll_on_focus(controls::button(ui, "Open mono audio settings")).clicked() {
             cx.audio.send(Command::OpenMonoSettings);
         }
     });
@@ -554,29 +555,36 @@ fn endpoint_balance(ui: &mut Ui, st: &mut MixerState, cx: &MixerCtx, ep: &Endpoi
 
 pub fn show_devices(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
     st.expire(ui.ctx());
-    ui.horizontal(|ui| {
+    let look = cx.look;
+    let scrim = Scrim::begin(ui, &look.p);
+    let header = ui.horizontal(|ui| {
         ui.label(RichText::new("Devices").font(semibold(18.0)));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if icon_button(ui, cx.look, Symbol::ArrowClockwise, "Refresh", None).clicked() {
+            if icon_button(ui, look, Symbol::ArrowClockwise, "Refresh", None).clicked() {
                 cx.audio.send(Command::LoadDevices);
             }
         });
     });
+    scrim.end(ui, look, header.response.rect);
     ui.add_space(4.0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         for flow in [Flow::Output, Flow::Input] {
             if flow == Flow::Input {
-                ui.add_space(cx.look.m.gap * 0.5);
+                ui.add_space(look.m.gap * 0.5);
             }
-            ui.label(
+            let scrim = Scrim::begin(ui, &look.p);
+            let title = ui.label(
                 RichText::new(if flow == Flow::Output { "Outputs" } else { "Inputs" })
                     .font(semibold(13.0))
-                    .color(cx.look.p.text_muted),
+                    .color(look.p.text_muted),
             );
+            scrim.end(ui, look, title.rect);
             ui.add_space(4.0);
             let devices = cx.snap.devices(flow);
             if devices.is_empty() {
-                ui.label(RichText::new("No active devices").small().color(cx.look.p.text_muted));
+                let scrim = Scrim::begin(ui, &look.p);
+                let empty = ui.label(RichText::new("No active devices").small().color(look.p.text_muted));
+                scrim.end(ui, look, empty.rect);
             }
             for d in devices {
                 ui.push_id(&d.id, |ui| {
@@ -598,10 +606,12 @@ pub fn show_devices(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
                             );
                         });
                         if d.is_default {
-                            ui.label(RichText::new("Default device").small().color(cx.look.p.accent));
-                        } else if widgets::scroll_on_focus(
-                            ui.add_enabled(cx.snap.can_switch_default, egui::Button::new("Make default")),
-                        )
+                            ui.label(RichText::new("Default device").small().color(cx.look.p.accent_text));
+                        } else if widgets::scroll_on_focus(controls::add_button(
+                            ui,
+                            cx.snap.can_switch_default,
+                            egui::Button::new("Make default"),
+                        ))
                         .clicked()
                         {
                             cx.audio.send(Command::SetDefaultDevice { flow, id: d.id.clone() });
@@ -678,10 +688,12 @@ fn disconnected_pins(ui: &mut Ui, cx: &mut MixerCtx, connected: &[crate::audio::
         .filter(|pin| !connected.iter().any(|d| d.id.eq_ignore_ascii_case(&pin.id)))
         .cloned()
         .collect();
+    let look = cx.look;
     for pin in missing {
         ui.push_id(("pinned-offline", &pin.id), |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let unpin = widgets::scroll_on_focus(ui.small_button("Unpin"));
+            let scrim = Scrim::begin(ui, &look.p);
+            let row = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let unpin = widgets::scroll_on_focus(controls::small_button(ui, "Unpin"));
                 widgets::set_name(ui, &unpin, &format!("Unpin {}", pin.name));
                 if unpin.clicked() {
                     cx.settings.pinned_devices.retain(|p| p.id != pin.id);
@@ -693,9 +705,13 @@ fn disconnected_pins(ui: &mut Ui, cx: &mut MixerCtx, connected: &[crate::audio::
                     crate::audio::preferences::move_item(&mut cx.settings.pinned_devices, index, delta);
                 }
                 let text = format!("{} · pinned, not connected", pin.name);
-                ui.add(egui::Label::new(RichText::new(&text).color(cx.look.p.text_muted)).truncate())
+                let label = ui
+                    .add(egui::Label::new(RichText::new(&text).color(look.p.text_muted)).truncate())
                     .on_hover_text(text);
+                // The layout takes all the height that is left; back only what it shows.
+                label.rect.union(unpin.rect)
             });
+            scrim.end(ui, look, row.inner);
         });
     }
 }
@@ -724,7 +740,8 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
         }
         may_restore && activation_released
     });
-    ui.horizontal(|ui| {
+    let scrim = Scrim::begin(ui, &look.p);
+    let header = ui.horizontal(|ui| {
         ui.add_space(2.0);
         ui.label(RichText::new("Apps").font(semibold(15.0)));
         ui.label(RichText::new(format!("{}", visible.len())).small().color(look.p.text_muted));
@@ -760,6 +777,7 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
             widgets::paint_symbol(ui.painter(), mag_rect, Symbol::MagnifyingGlass, look.p.text_muted);
         });
     });
+    scrim.end(ui, look, header.response.rect);
     ui.add_space(4.0);
 
     if visible.is_empty() {
@@ -769,7 +787,8 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
             return;
         }
         ui.add_space(24.0);
-        ui.vertical_centered(|ui| {
+        let scrim = Scrim::begin(ui, &look.p);
+        let group = ui.vertical_centered(|ui| {
             let searching = !st.filter.trim().is_empty();
             let reveal_idle = searching && idle_matches > 0;
             let text = if reveal_idle {
@@ -785,7 +804,7 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
             };
             ui.label(RichText::new(text).color(look.p.text_muted));
             if reveal_idle {
-                let button = ui.button("Show idle apps");
+                let button = controls::button(ui, "Show idle apps");
                 if button.clicked() {
                     cx.settings.show_inactive_apps = true;
                     // The button disappears. Wait out held activation keys before
@@ -799,6 +818,7 @@ fn apps_section(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx) {
                 }
             }
         });
+        scrim.end(ui, look, group.response.rect);
         return;
     }
 
@@ -848,7 +868,7 @@ fn placeholder_row(ui: &mut Ui, st: &MixerState, cx: &mut MixerCtx, app: &AppEnt
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                let unpin = widgets::scroll_on_focus(ui.button("Unpin"));
+                let unpin = widgets::scroll_on_focus(controls::button(ui, "Unpin"));
                 // The visible text is short so the row fits; the accessible name says which app.
                 widgets::set_name(ui, &unpin, &format!("Unpin {name}"));
                 if unpin
@@ -916,9 +936,9 @@ fn app_row(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry) 
             let galley = ui.painter().layout_job(job);
 
             let (a11y_status, status_color) = if app.muted {
-                ("Muted", p.danger)
+                ("Muted", p.danger_text)
             } else if app.activity == Activity::Playing {
-                ("Playing", p.playing)
+                ("Playing", p.playing_text)
             } else {
                 ("Idle", p.text_muted)
             };
@@ -982,7 +1002,7 @@ fn app_row(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry) 
             let mut v = st.value(&target, app.volume);
             if pinned || soloed {
                 let label = if soloed { format!("End solo for {name}") } else { format!("Solo {name}") };
-                if icon_button(ui, look, Symbol::Headphones { filled: soloed }, &label, soloed.then_some(p.accent))
+                if icon_button(ui, look, Symbol::Headphones { filled: soloed }, &label, soloed.then_some(p.accent_ink))
                     .clicked()
                 {
                     cx.audio.send(Command::ToggleSolo { key: app.key.clone() });
@@ -1033,15 +1053,16 @@ fn app_row(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry) 
     let rect = block.response.rect;
     let hovered = ui.rect_contains_pointer(rect);
     let hover_t = ui.ctx().animate_bool(ui.make_persistent_id(("row-hover", &app.key)), hovered || expanded);
-    if hover_t > 0.005 {
-        ui.painter().set(
-            bg,
-            Shape::rect_filled(
-                rect,
-                CornerRadius::same(look.m.radius_inner),
-                p.surface_hover.gamma_multiply(hover_t * if expanded { 0.75 } else { 1.0 }),
-            ),
-        );
+    let radius = CornerRadius::same(look.m.radius_inner);
+    let hover = (hover_t > 0.005).then(|| {
+        Shape::rect_filled(rect, radius, p.surface_hover.gamma_multiply(hover_t * if expanded { 0.75 } else { 1.0 }))
+    });
+    if p.scrim != Color32::TRANSPARENT {
+        let mut shapes = vec![Shape::rect_filled(rect, radius, p.scrim)];
+        shapes.extend(hover);
+        ui.painter().set(bg, Shape::Vec(shapes));
+    } else if let Some(hover) = hover {
+        ui.painter().set(bg, hover);
     }
 }
 
@@ -1097,7 +1118,7 @@ fn details(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntry, 
             BalanceState::Mixed => {
                 ui.label(RichText::new("Differs between streams").small().color(p.text_muted))
                     .on_hover_text("Resets all streams to center.");
-                if widgets::scroll_on_focus(ui.small_button("Center all")).clicked() {
+                if widgets::scroll_on_focus(controls::small_button(ui, "Center all")).clicked() {
                     cx.audio.send(Command::SetAppBalance { key: app.key.clone(), balance: 0.0 });
                 }
             }
@@ -1270,7 +1291,7 @@ fn order_buttons(
 ) -> isize {
     let mut delta = 0;
     let mut add = |ui: &mut Ui, enabled: bool, text: &str, name: &str, step: isize| {
-        let button = ui.add_enabled(enabled, egui::Button::new(text).small());
+        let button = controls::add_button(ui, enabled, egui::Button::new(text).small());
         widgets::set_name(ui, &button, name);
         if widgets::scroll_on_focus(button).clicked() {
             delta = step;
@@ -1301,7 +1322,7 @@ fn rename_row(ui: &mut Ui, st: &mut MixerState, cx: &mut MixerCtx, app: &AppEntr
         if field.lost_focus() && crate::audio::preferences::set_custom_name(&mut cx.settings.app_names, key, draft) {
             *draft = crate::audio::preferences::custom_name(&cx.settings.app_names, key).unwrap_or_default().to_owned();
         }
-        let reset = ui.add_enabled(current.is_some(), egui::Button::new("Reset").small());
+        let reset = controls::add_button(ui, current.is_some(), egui::Button::new("Reset").small());
         widgets::set_name(ui, &reset, &format!("Reset the name of {original}"));
         if widgets::scroll_on_focus(reset).clicked() {
             crate::audio::preferences::set_custom_name(&mut cx.settings.app_names, key, "");
@@ -1462,6 +1483,631 @@ mod layout_tests {
     use crate::audio::{DeviceInfo, DeviceState, EndpointState};
     use crate::settings::{Density, MIN_WIDTH};
     use crate::ui::test_support::{Frame, Harness, is_interactive, past_right_edge, unnamed};
+
+    #[derive(Clone, Debug)]
+    enum Painted {
+        Fill(Rect, Color32),
+        Text(Rect, String),
+    }
+
+    fn flatten(shape: &Shape, clip: Rect, out: &mut Vec<Painted>) {
+        match shape {
+            Shape::Vec(list) => {
+                for s in list {
+                    flatten(s, clip, out);
+                }
+            }
+            Shape::Rect(r) if r.fill != Color32::TRANSPARENT && clip.intersects(r.rect) => {
+                out.push(Painted::Fill(r.rect.intersect(clip), r.fill));
+            }
+            Shape::Text(t) if !t.galley.text().is_empty() => {
+                let rect = t.visual_bounding_rect();
+                if clip.intersects(rect) {
+                    out.push(Painted::Text(rect.intersect(clip), t.galley.text().to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn paint_frame(
+        harness: &Harness,
+        width: f32,
+        height: f32,
+        events: Vec<egui::Event>,
+        mut ui_fn: impl FnMut(&mut Ui),
+    ) -> Vec<Painted> {
+        let mut painted = Vec::new();
+        for pass in 0..6 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height))),
+                time: Some(pass as f64 * 0.02),
+                events: events.clone(),
+                ..Default::default()
+            };
+            let output = harness.ctx.run_ui(input, |ui| ui_fn(ui));
+            if pass == 5 {
+                for clipped in &output.shapes {
+                    flatten(&clipped.shape, clipped.clip_rect, &mut painted);
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        painted
+    }
+
+    fn guard_violations(p: &crate::ui::theme::Palette, painted: &[Painted]) -> Vec<String> {
+        let allowed = [p.card, p.scrim, p.dock, p.surface_strong];
+        let mut backing = Vec::new();
+        let mut violations = Vec::new();
+        for item in painted {
+            match item {
+                Painted::Fill(rect, fill) if allowed.contains(fill) => backing.push(*rect),
+                Painted::Text(rect, text) => {
+                    let covered = backing.iter().any(|b| {
+                        rect.min.x >= b.min.x - 1.0
+                            && rect.max.x <= b.max.x + 1.0
+                            && rect.min.y >= b.min.y - 1.0
+                            && rect.max.y <= b.max.y + 1.0
+                    });
+                    if !covered {
+                        violations.push(format!(
+                            "{text:?} at ({:.1},{:.1})-({:.1},{:.1})",
+                            rect.min.x, rect.min.y, rect.max.x, rect.max.y
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        violations
+    }
+
+    fn melted_harness(density: Density, dark: bool) -> Harness {
+        melted_surface_harness(density, dark, true)
+    }
+
+    fn melted_surface_harness(density: Density, dark: bool, glass: bool) -> Harness {
+        let mut h = Harness::new(density);
+        h.look.p = crate::ui::theme::styled_palette(
+            crate::settings::Style::LiquidGlass,
+            dark,
+            glass,
+            crate::settings::Accent::Violet,
+            false,
+        );
+        crate::ui::theme::apply(&h.ctx, &h.look.p, &h.look.m, false);
+        h
+    }
+
+    fn paint_devices(
+        h: &Harness,
+        width: f32,
+        height: f32,
+        snap: &AudioSnapshot,
+        settings: &mut Settings,
+    ) -> Vec<Painted> {
+        let look = h.look;
+        let audio = AudioHandle::detached();
+        let meters = Meters::default();
+        let mut state = MixerState::default();
+        let mut icons = IconService::detached();
+        paint_frame(h, width, height, Vec::new(), |ui| {
+            let mut cx = MixerCtx {
+                audio: &audio,
+                snap,
+                meters: &meters,
+                look: &look,
+                settings: &mut *settings,
+                icons: &mut icons,
+            };
+            show_devices(ui, &mut state, &mut cx);
+        })
+    }
+
+    fn paint_profiles(h: &Harness, width: f32, height: f32, settings: &mut Settings) -> Vec<Painted> {
+        let look = h.look;
+        let audio = AudioHandle::detached();
+        let snapshot = AudioSnapshot::default();
+        let mut editor = crate::ui::presets::PresetEditor::default();
+        let mut errors = Vec::new();
+        paint_frame(h, width, height, Vec::new(), |ui| {
+            crate::ui::presets::show(ui, &look, &mut editor, settings, &snapshot, &audio, &mut errors);
+        })
+    }
+
+    fn paint_settings(h: &Harness, width: f32, height: f32, settings: &mut Settings) -> Vec<Painted> {
+        let look = h.look;
+        let audio = AudioHandle::detached();
+        let mut icons = IconService::detached();
+        let mut editor = crate::ui::hotkey_editor::HotkeyEditor::default();
+        let mut login = crate::platform::startup::LoginState::Disabled;
+        let mut confirm = false;
+        let mut transfer = crate::ui::settings_view::TransferUi::default();
+        let mut errors = Vec::new();
+        let path = std::path::PathBuf::from(r"C:\settings.json");
+        paint_frame(h, width, height, Vec::new(), |ui| {
+            let mut cx = crate::ui::settings_view::SettingsCtx {
+                look: &look,
+                settings: &mut *settings,
+                login: &mut login,
+                glass: crate::ui::GlassStatus::Active,
+                support: crate::platform::backdrop::Support::Full,
+                software_renderer: false,
+                can_switch_default: true,
+                can_route_apps: true,
+                confirm_route_reset: &mut confirm,
+                transfer: &mut transfer,
+                audio: &audio,
+                icons: &mut icons,
+                settings_path: &path,
+                hotkeys: None,
+                hotkey_editor: &mut editor,
+                errors: &mut errors,
+            };
+            crate::ui::settings_view::show(ui, &mut cx);
+        })
+    }
+
+    #[test]
+    fn solid_melted_text_shapes_sit_on_an_earlier_backing_fill() {
+        let mut violations = Vec::new();
+        for dark in [true, false] {
+            let theme_name = if dark { "dark" } else { "light" };
+            let density = Density::Comfortable;
+            let (width, height) = (448.0, 640.0);
+
+            // Mixer with apps present, one hovered, one expanded and one offline pin.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let look = h.look;
+                let audio = AudioHandle::detached();
+                let meters = Meters::default();
+                let mut snap = snapshot();
+                snap.apps = vec![
+                    app(AppKey::System, "System sounds"),
+                    app(AppKey::Exe(r"c:\apps\player.exe".into()), "Media Player"),
+                    app(AppKey::Exe(r"c:\apps\chat.exe".into()), "Chat"),
+                ];
+                let mut settings = Settings::default();
+                settings.pinned_apps.push(offline_pin());
+                let mut state = MixerState::default();
+                state.expanded.insert(snap.apps[1].key.clone());
+                let mut icons = IconService::detached();
+                let probe = h.run(width, height, |ui| {
+                    let mut cx = MixerCtx {
+                        audio: &audio,
+                        snap: &snap,
+                        meters: &meters,
+                        look: &look,
+                        settings: &mut settings,
+                        icons: &mut icons,
+                    };
+                    show(ui, &mut state, &mut cx);
+                });
+                let hover = probe
+                    .widgets
+                    .iter()
+                    .find(|w| w.name.starts_with("Media Player,"))
+                    .and_then(|w| w.bounds)
+                    .expect("Media Player row")
+                    .center();
+                let painted = paint_frame(&h, width, height, vec![egui::Event::PointerMoved(hover)], |ui| {
+                    let mut cx = MixerCtx {
+                        audio: &audio,
+                        snap: &snap,
+                        meters: &meters,
+                        look: &look,
+                        settings: &mut settings,
+                        icons: &mut icons,
+                    };
+                    show(ui, &mut state, &mut cx);
+                });
+                violations.extend(
+                    guard_violations(&look.p, &painted).into_iter().map(|v| format!("{theme_name} mixer: {v}")),
+                );
+            }
+
+            // Mixer empty state.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let snap = AudioSnapshot { status: ServiceStatus::Ok, ..Default::default() };
+                let mut settings = Settings::default();
+                let mut state = MixerState::default();
+                let mut icons = IconService::detached();
+                let painted = paint_frame(&h, width, height, Vec::new(), |ui| {
+                    let audio = AudioHandle::detached();
+                    let meters = Meters::default();
+                    let look = h.look;
+                    let mut cx = MixerCtx {
+                        audio: &audio,
+                        snap: &snap,
+                        meters: &meters,
+                        look: &look,
+                        settings: &mut settings,
+                        icons: &mut icons,
+                    };
+                    show(ui, &mut state, &mut cx);
+                });
+                violations.extend(
+                    guard_violations(&h.look.p, &painted).into_iter().map(|v| format!("{theme_name} mixer empty: {v}")),
+                );
+            }
+
+            // Mixer filter with no match.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let snap = snapshot();
+                let mut settings = Settings::default();
+                let mut state = MixerState { filter: "no-such-app".into(), ..Default::default() };
+                let mut icons = IconService::detached();
+                let painted = paint_frame(&h, width, height, Vec::new(), |ui| {
+                    let audio = AudioHandle::detached();
+                    let meters = Meters::default();
+                    let look = h.look;
+                    let mut cx = MixerCtx {
+                        audio: &audio,
+                        snap: &snap,
+                        meters: &meters,
+                        look: &look,
+                        settings: &mut settings,
+                        icons: &mut icons,
+                    };
+                    show(ui, &mut state, &mut cx);
+                });
+                violations.extend(
+                    guard_violations(&h.look.p, &painted)
+                        .into_iter()
+                        .map(|v| format!("{theme_name} mixer filter: {v}")),
+                );
+            }
+
+            // Devices with a disconnected pin.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let snap = snapshot();
+                let mut settings = Settings::default();
+                settings
+                    .pinned_devices
+                    .push(crate::audio::preferences::PinnedDevice { id: "gone".into(), name: "Gone Output".into() });
+                let painted = paint_devices(&h, width, height, &snap, &mut settings);
+                violations.extend(
+                    guard_violations(&h.look.p, &painted).into_iter().map(|v| format!("{theme_name} devices pin: {v}")),
+                );
+            }
+
+            // Devices with no devices.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let snap = AudioSnapshot { status: ServiceStatus::Ok, ..Default::default() };
+                let mut settings = Settings::default();
+                let painted = paint_devices(&h, width, height, &snap, &mut settings);
+                violations.extend(
+                    guard_violations(&h.look.p, &painted)
+                        .into_iter()
+                        .map(|v| format!("{theme_name} devices empty: {v}")),
+                );
+            }
+
+            // Profiles empty and with entries.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let mut settings = Settings::default();
+                let painted = paint_profiles(&h, width, height, &mut settings);
+                violations.extend(
+                    guard_violations(&h.look.p, &painted)
+                        .into_iter()
+                        .map(|v| format!("{theme_name} profiles empty: {v}")),
+                );
+                settings
+                    .presets
+                    .push(crate::audio::preferences::VolumePreset { name: "Gaming".into(), ..Default::default() });
+                let painted = paint_profiles(&h, width, height, &mut settings);
+                violations.extend(
+                    guard_violations(&h.look.p, &painted).into_iter().map(|v| format!("{theme_name} profiles: {v}")),
+                );
+            }
+
+            // Settings, tall enough to show every section without scrolling.
+            {
+                let h = melted_surface_harness(density, dark, false);
+                let mut settings = Settings::default();
+                let painted = paint_settings(&h, width, 6000.0, &mut settings);
+                assert!(painted.iter().any(|item| matches!(item, Painted::Text(_, text) if text == "About")));
+                violations.extend(
+                    guard_violations(&h.look.p, &painted).into_iter().map(|v| format!("{theme_name} settings: {v}")),
+                );
+            }
+        }
+        assert!(violations.is_empty(), "text without a backing fill:\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn solid_melted_backings_keep_their_ends_and_stay_as_small_as_their_row() {
+        let h = melted_surface_harness(Density::Comfortable, true, false);
+        let look = h.look;
+        let (width, height) = (448.0, 640.0);
+        // The fill behind a text, as it stays visible after clipping.
+        let behind = |painted: &[Painted], wanted: &str| -> (Rect, Rect) {
+            let text = painted.iter().find_map(|item| match item {
+                Painted::Text(rect, text) if text.starts_with(wanted) => Some(*rect),
+                _ => None,
+            });
+            let text = text.unwrap_or_else(|| panic!("{wanted:?} is not visible"));
+            let fill = painted.iter().find_map(|item| match item {
+                Painted::Fill(rect, fill) if *fill == look.p.scrim && rect.contains_rect(text) => Some(*rect),
+                _ => None,
+            });
+            (text, fill.unwrap_or_else(|| panic!("{wanted:?} has no backing")))
+        };
+        let (audio, snap, meters) = (AudioHandle::detached(), snapshot(), Meters::default());
+        let (mut settings, mut icons, mut state) =
+            (Settings::default(), IconService::detached(), MixerState::default());
+        settings
+            .pinned_devices
+            .push(crate::audio::preferences::PinnedDevice { id: "gone".into(), name: "Gone Output".into() });
+
+        // The Apps header sits in a panel that clips at the content's sides.
+        let pad = look.m.pad;
+        let mixer = paint_frame(&h, width, height, Vec::new(), |ui| {
+            egui::Frame::NONE.inner_margin(Margin::same(pad as i8)).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap: &snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            });
+        });
+        let (_, apps) = behind(&mixer, "Apps");
+        assert_eq!((apps.min.x, apps.max.x), (pad - 8.0, width - pad + 8.0), "the Apps backing lost its ends");
+
+        let devices = paint_devices(&h, width, height, &snap, &mut settings);
+        let (text, pin) = behind(&devices, "Gone Output");
+        assert!(pin.height() <= text.height() + 24.0, "the offline pin backing is {} pt tall", pin.height());
+    }
+
+    fn uncovered_in(region: Rect, fills: &[Rect], step: f32) -> f32 {
+        let mut area = 0.0;
+        let mut y = region.min.y + step * 0.5;
+        while y < region.max.y {
+            let mut x = region.min.x + step * 0.5;
+            while x < region.max.x {
+                if !fills.iter().any(|r| r.contains(pos2(x, y))) {
+                    area += step * step;
+                }
+                x += step;
+            }
+            y += step;
+        }
+        area
+    }
+
+    #[test]
+    fn melted_mixer_leaves_the_window_open_between_rows_and_at_margins() {
+        let h = melted_harness(Density::Comfortable, true);
+        let look = h.look;
+        let (width, height) = (480.0, 720.0);
+        let pad = look.m.pad;
+        let audio = AudioHandle::detached();
+        let snap = snapshot();
+        let meters = Meters::default();
+        let mut settings = Settings::default();
+        let mut state = MixerState::default();
+        let mut icons = IconService::detached();
+        let render = |ui: &mut Ui, settings: &mut Settings, state: &mut MixerState, icons: &mut IconService| {
+            egui::Frame::NONE.inner_margin(Margin::same(pad as i8)).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                let mut cx = MixerCtx { audio: &audio, snap: &snap, meters: &meters, look: &look, settings, icons };
+                show(ui, state, &mut cx);
+            });
+        };
+        let frame = h.run(width, height, |ui| render(ui, &mut settings, &mut state, &mut icons));
+        let painted = paint_frame(&h, width, height, Vec::new(), |ui| {
+            render(ui, &mut settings, &mut state, &mut icons);
+        });
+        let allowed = [look.p.card, look.p.scrim, look.p.dock];
+        let fills: Vec<Rect> = painted
+            .iter()
+            .filter_map(|item| match item {
+                Painted::Fill(rect, fill) if allowed.contains(fill) => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let row_rect = |prefix: &str| -> Rect {
+            let widget = frame.widgets.iter().find(|w| w.name.starts_with(prefix)).unwrap_or_else(|| {
+                panic!("missing row widget {prefix:?}: {:?}", frame.widgets.iter().map(|w| &w.name).collect::<Vec<_>>())
+            });
+            let row = widget.bounds.expect("row bounds");
+            assert!(!fills.iter().any(|r| r.contains(row.center())), "extra backing on {prefix:?}: {fills:?}");
+            row
+        };
+        let first = row_rect("System sounds,");
+        let second = row_rect("A Media Player");
+        let content = Rect::from_min_max(pos2(pad, pad), pos2(width - pad, height - pad));
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+        let margins = [
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(width, pad)),
+            Rect::from_min_max(pos2(0.0, height - pad), pos2(width, height)),
+            Rect::from_min_max(pos2(0.0, pad), pos2(pad, height - pad)),
+            Rect::from_min_max(pos2(width - pad, pad), pos2(width, height - pad)),
+        ];
+        let margin_open: f32 = margins.iter().map(|m| uncovered_in(*m, &fills, 1.0)).sum();
+        assert!(uncovered_in(window, &fills, 1.0) > 0.0, "whole window covered by card/scrim/dock fills: {fills:?}");
+        assert!(margin_open > 0.0, "window margins fully covered by card/scrim/dock fills: {fills:?}");
+        assert!(second.min.y > first.max.y, "app rows overlap: first={first:?} second={second:?} fills={fills:?}");
+        let gap = Rect::from_min_max(pos2(content.min.x, first.max.y), pos2(content.max.x, second.min.y));
+        assert!(gap.height() > 0.0, "app rows touch: first={first:?} second={second:?}");
+        let shrink = 0.25;
+        let inside = gap.shrink(shrink);
+        let covering: Vec<Rect> = fills.iter().copied().filter(|r| r.intersects(inside)).collect();
+        assert!(
+            covering.is_empty(),
+            "gap between app rows {gap:?} is covered by {covering:?}; first={first:?} second={second:?} fills={fills:?}"
+        );
+        assert!(uncovered_in(gap, &fills, 0.5) > 0.0, "gap between app rows {gap:?} is not open");
+    }
+
+    #[test]
+    fn settled_melted_mixer_frame_requests_no_repaint() {
+        for dark in [true, false] {
+            let h = melted_harness(Density::Comfortable, dark);
+            let look = h.look;
+            let audio = AudioHandle::detached();
+            let snap = snapshot();
+            let meters = Meters::default();
+            let mut settings = Settings::default();
+            let mut state = MixerState::default();
+            let mut icons = IconService::detached();
+            h.run(448.0, 640.0, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap: &snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            });
+            assert!(!h.ctx.has_requested_repaint(), "Melted dark={dark} Mixer asked for a repaint after settling");
+        }
+    }
+
+    #[test]
+    fn classic_and_melted_accessible_bounds_match() {
+        use crate::settings::Accent;
+        type Shot = Vec<(egui::accesskit::Role, String, Option<Rect>)>;
+
+        fn shot(frame: &Frame) -> Shot {
+            frame.widgets.iter().map(|w| (w.role, w.name.clone(), w.bounds)).collect()
+        }
+        fn classic_harness(density: Density) -> Harness {
+            let mut h = Harness::new(density);
+            h.look.p = crate::ui::theme::palette(true, false, Accent::Violet, false);
+            crate::ui::theme::apply(&h.ctx, &h.look.p, &h.look.m, false);
+            h
+        }
+
+        let mixer = |h: &Harness, width: f32| -> Shot {
+            let look = h.look;
+            let audio = AudioHandle::detached();
+            let snap = snapshot();
+            let meters = Meters::default();
+            let mut settings = Settings::default();
+            settings.pinned_apps.push(offline_pin());
+            let mut state = MixerState::default();
+            let mut icons = IconService::detached();
+            let frame = h.run(width, 720.0, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap: &snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show(ui, &mut state, &mut cx);
+            });
+            shot(&frame)
+        };
+        let devices = |h: &Harness, width: f32| -> Shot {
+            let look = h.look;
+            let audio = AudioHandle::detached();
+            let snap = snapshot();
+            let meters = Meters::default();
+            let mut settings = Settings::default();
+            settings
+                .pinned_devices
+                .push(crate::audio::preferences::PinnedDevice { id: "gone".into(), name: "Gone Output".into() });
+            let mut state = MixerState::default();
+            let mut icons = IconService::detached();
+            let frame = h.run(width, 720.0, |ui| {
+                let mut cx = MixerCtx {
+                    audio: &audio,
+                    snap: &snap,
+                    meters: &meters,
+                    look: &look,
+                    settings: &mut settings,
+                    icons: &mut icons,
+                };
+                show_devices(ui, &mut state, &mut cx);
+            });
+            shot(&frame)
+        };
+        let profiles = |h: &Harness, width: f32| -> Shot {
+            let look = h.look;
+            let audio = AudioHandle::detached();
+            let snapshot = AudioSnapshot::default();
+            let mut settings = Settings::default();
+            settings
+                .presets
+                .push(crate::audio::preferences::VolumePreset { name: "Gaming".into(), ..Default::default() });
+            let mut editor = crate::ui::presets::PresetEditor::default();
+            let mut errors = Vec::new();
+            let frame = h.run(width, 720.0, |ui| {
+                crate::ui::presets::show(ui, &look, &mut editor, &mut settings, &snapshot, &audio, &mut errors);
+            });
+            shot(&frame)
+        };
+        let settings_view = |h: &Harness, width: f32| -> Shot {
+            let look = h.look;
+            let audio = AudioHandle::detached();
+            let mut icons = IconService::detached();
+            let mut editor = crate::ui::hotkey_editor::HotkeyEditor::default();
+            let mut login = crate::platform::startup::LoginState::Disabled;
+            let mut confirm = false;
+            let mut transfer = crate::ui::settings_view::TransferUi::default();
+            let mut errors = Vec::new();
+            let mut settings = Settings::default();
+            let path = std::path::PathBuf::from(r"C:\settings.json");
+            let frame = h.run(width, 720.0, |ui| {
+                let mut cx = crate::ui::settings_view::SettingsCtx {
+                    look: &look,
+                    settings: &mut settings,
+                    login: &mut login,
+                    glass: crate::ui::GlassStatus::Active,
+                    support: crate::platform::backdrop::Support::Full,
+                    software_renderer: false,
+                    can_switch_default: true,
+                    can_route_apps: true,
+                    confirm_route_reset: &mut confirm,
+                    transfer: &mut transfer,
+                    audio: &audio,
+                    icons: &mut icons,
+                    settings_path: &path,
+                    hotkeys: None,
+                    hotkey_editor: &mut editor,
+                    errors: &mut errors,
+                };
+                crate::ui::settings_view::show(ui, &mut cx);
+            });
+            shot(&frame)
+        };
+
+        for density in [Density::Comfortable, Density::Compact] {
+            for width in [360.0_f32, 480.0] {
+                let classic = classic_harness(density);
+                let melted = melted_harness(density, true);
+                let cases = [
+                    ("mixer", mixer(&classic, width), mixer(&melted, width)),
+                    ("devices", devices(&classic, width), devices(&melted, width)),
+                    ("profiles", profiles(&classic, width), profiles(&melted, width)),
+                    ("settings", settings_view(&classic, width), settings_view(&melted, width)),
+                ];
+                for (view, classic_bounds, melted_bounds) in cases {
+                    assert_eq!(
+                        classic_bounds, melted_bounds,
+                        "accessibility bounds changed between Classic and Melted for {view} at width {width} density {density:?}"
+                    );
+                }
+            }
+        }
+    }
 
     const LONG_DEVICE: &str = "HDMI-1 (NVIDIA High Definition Audio)";
     const LONG_MIC: &str = "Microphone (USB Audio Device With A Long Name)";
@@ -1808,8 +2454,16 @@ mod layout_tests {
             let Self { harness, audio, settings, icons, state, snap, .. } = self;
             let (look, meters) = (harness.look, Meters::default());
             harness.run_with_events_frames(450.0, 700.0, events, frames, |ui| {
+                let pass = look.p.glass.then(|| {
+                    ui.painter().rect_filled(ui.max_rect(), 0, look.p.base);
+                    let active = controls::eligible(settings, &look.p, crate::ui::GlassStatus::Active, true);
+                    controls::Pass::begin(ui, &look.p, active)
+                });
                 let mut cx = MixerCtx { audio, snap, meters: &meters, look: &look, settings, icons };
                 show(ui, state, &mut cx);
+                if let Some(pass) = pass {
+                    pass.finish(ui);
+                }
             })
         }
 
@@ -1852,6 +2506,85 @@ mod layout_tests {
 
     fn widget<'a>(frame: &'a Frame, name: &str) -> &'a crate::ui::test_support::Widget {
         frame.widgets.iter().find(|w| w.name == name).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn clear_controls_match_the_device_pickers_and_accesskit_commits_once() {
+        use crate::settings::Style;
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        for (name, style) in
+            PICKERS.into_iter().flat_map(|name| [Style::Classic, Style::LiquidGlass].map(|s| (name, s)))
+        {
+            let mut p = Picker::new(name);
+            p.settings.style = style;
+            p.settings.beta_refraction = false;
+            p.harness.look.p = crate::ui::theme::styled_palette(style, true, true, Default::default(), false);
+            crate::ui::theme::apply(&p.harness.ctx, &p.harness.look.p, &p.harness.look.m, false);
+            let closed = p.pass(vec![]);
+            let opened = p.key(Key::Enter);
+            let moved = p.key(Key::ArrowDown);
+            p.key(Key::Escape);
+            p.settings.beta_refraction = true;
+            let compare = |off: &Frame, on: &Frame| {
+                assert_eq!(off.content_right, on.content_right);
+                assert_eq!(off.widgets.len(), on.widgets.len());
+                for (a, b) in off.widgets.iter().zip(&on.widgets) {
+                    let fields = |w: &crate::ui::test_support::Widget| {
+                        (
+                            w.node,
+                            w.role,
+                            w.name.clone(),
+                            w.value.clone(),
+                            w.bounds,
+                            w.disabled,
+                            w.focused,
+                            w.expanded,
+                            w.selected,
+                            w.active,
+                        )
+                    };
+                    assert_eq!(fields(a), fields(b), "{name}");
+                }
+            };
+            let tiles = |p: &Picker| {
+                p.harness.ctx.tex_manager().read().allocated().filter(|(_, m)| m.name == "Clear controls").count()
+            };
+            compare(&closed, &p.pass(vec![]));
+            let rest = tiles(&p);
+            assert!(rest >= 3, "missing {style:?} triggers for {name}");
+            compare(&opened, &p.key(Key::Enter));
+            assert_eq!(tiles(&p), rest + 1, "missing {name} panel");
+            let on = p.key(Key::ArrowDown);
+            compare(&moved, &on);
+            assert!(p.commands().is_empty());
+            let target_node = widget(&on, "Charlie").node;
+            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node, data: None };
+            let frame = p.pass(vec![egui::Event::AccessKitActionRequest(request)]);
+            assert_eq!(p.status(&frame), (false, true, "-".into()));
+            let sent = p.commands();
+            assert!(sent.len() == 1 && sent[0].contains("id-Charlie"), "{name}: {sent:?}");
+            assert_eq!(tiles(&p), rest);
+            p.settings.beta_refraction = false;
+            p.pass(vec![]);
+            assert_eq!(tiles(&p), 0);
+        }
+    }
+
+    #[test]
+    fn clear_controls_reorder_buttons_remain_named_and_keep_their_end_stops() {
+        use crate::ui::clear_controls::Pass;
+        let h = Harness::new(Density::Compact);
+        let frame = h.run(360.0, 100.0, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0, h.look.p.card);
+            let pass = Pass::begin(ui, &h.look.p, true);
+            ui.horizontal(|ui| {
+                assert_eq!(order_buttons(ui, 0, 2, ("Earlier", "Later"), ("Move up", "Move down"), false), 0);
+            });
+            pass.finish(ui);
+        });
+        assert!(widget(&frame, "Move up").disabled);
+        assert!(!widget(&frame, "Move down").disabled);
+        assert_eq!(h.ctx.tex_manager().read().allocated().filter(|(_, m)| m.name == "Clear controls").count(), 2);
     }
 
     #[test]

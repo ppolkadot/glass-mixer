@@ -27,6 +27,7 @@ pub struct Widget {
     pub focused: bool,
     pub expanded: Option<bool>,
     pub selected: Option<bool>,
+    pub toggled: Option<accesskit::Toggled>,
     /// The option a focused combo box points at.
     pub active: bool,
     pub has_description: bool,
@@ -172,6 +173,7 @@ impl Harness {
                 focused: id == focus_id,
                 expanded: node.is_expanded(),
                 selected: node.is_selected(),
+                toggled: node.toggled(),
                 active: raw_nodes.get(&focus_id).and_then(|n| n.active_descendant()) == Some(id),
                 has_description: node.description().is_some_and(|d| !d.is_empty()),
                 bounds: node.bounds().map(|b| {

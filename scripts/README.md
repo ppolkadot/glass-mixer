@@ -34,6 +34,11 @@ opaque fallback on the command line in both release and debug builds.
 `lifecycle.ps1` and `verify-ui.ps1` also accept `-Renderer wgpu`. Release
 builds ignore the `GLASS_MIXER_DEV_*` environment variables.
 
+To look at the interface with sample data, without audio, a tray icon, shortcuts or
+saved settings, use the preview options in
+[Styles and refractive controls](../docs/REFRACTIVE_CONTROLS.md#preview-without-audio-or-settings).
+They work in release and debug builds.
+
 Packaging skips signing when `GLASS_MIXER_SIGN_CERT_SHA1` is unset. To sign,
 install a code-signing certificate with its private key in the current user's
 certificate store, then set the 40-digit thumbprint in that environment variable.

@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPRIGHT, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, PostMessageW, SC_MAXIMIZE, SC_RESTORE, SM_CXFRAME,
     SM_CXPADDEDBORDER, SM_CYFRAME, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SetWindowLongPtrW, SetWindowPos, WM_CANCELMODE, WM_CAPTURECHANGED, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-    WM_NCMOUSEMOVE, WM_STYLECHANGING, WM_SYSCOMMAND, WS_DLGFRAME,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_STYLECHANGING, WM_SYSCOMMAND, WS_DLGFRAME,
 };
 
 use super::window::Hwnd;
@@ -235,6 +235,10 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wp: WPARAM, lp: LPA
             params.rgrc[0].top = top + inset;
             LRESULT(0)
         }
+        // On activation Windows paints its own top frame edge over the client area, and it
+        // stays until the next repaint. -1 skips only that painting: the activation itself,
+        // winit's focus handling and the DWM shadow are unchanged.
+        WM_NCACTIVATE => unsafe { DefSubclassProc(hwnd, message, wp, LPARAM(-1)) },
         WM_NCHITTEST => {
             let result = unsafe { DefSubclassProc(hwnd, message, wp, lp) };
             if result.0 as u32 != HTCLIENT {
@@ -332,6 +336,49 @@ mod tests {
         let (cancelled, toggled) = ZoomPress::Cancel.apply(pressed);
         assert!(!cancelled && !toggled);
         assert_eq!(ZoomPress::Release { over: true }.apply(cancelled), (false, false));
+    }
+
+    #[test]
+    fn activation_reaches_the_window_without_painting_the_native_frame() {
+        use std::sync::atomic::AtomicIsize;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GWLP_WNDPROC, HWND_MESSAGE, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+        static SEEN: [AtomicIsize; 2] = [AtomicIsize::new(-9), AtomicIsize::new(0)];
+        unsafe extern "system" fn record(_: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if message == WM_NCACTIVATE {
+                SEEN[0].store(wp.0 as isize, Ordering::SeqCst);
+                SEEN[1].store(lp.0, Ordering::SeqCst);
+            }
+            LRESULT(1)
+        }
+        let (style, name) = (WINDOW_STYLE::default(), windows::core::w!("STATIC"));
+        // A message-only window: never shown, never active.
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), name, name, style, 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+        }
+        .unwrap();
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, record as *const () as isize) };
+        let state = State {
+            layout: Mutex::default(),
+            zoom_hover: AtomicBool::new(false),
+            zoom_pressed: AtomicBool::new(false),
+            tracking: AtomicBool::new(false),
+            attached: AtomicBool::new(false),
+            ctx: egui::Context::default(),
+        };
+        let data = (&raw const state) as usize;
+        assert!(unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, data) }.as_bool());
+        for active in [1_usize, 0] {
+            let result = unsafe { SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(active)), Some(LPARAM(0))) };
+            assert_eq!(result, LRESULT(1), "the window's own answer is returned");
+            assert_eq!(SEEN[0].load(Ordering::SeqCst), active as isize);
+            assert_eq!(SEEN[1].load(Ordering::SeqCst), -1, "native frame painting must stay off");
+        }
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID);
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 
     #[test]

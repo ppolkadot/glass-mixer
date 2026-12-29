@@ -12,7 +12,7 @@ use crate::platform::startup::{self, LoginState};
 use crate::platform::sysprefs::SystemPrefs;
 use crate::platform::tray::{Tray, TrayAction};
 use crate::platform::window::{self, Hwnd};
-use crate::settings::{Backdrop, Settings, SettingsStore, ThemeMode, WindowGeometry};
+use crate::settings::{Accent, Backdrop, Settings, SettingsStore, ThemeMode, WindowGeometry};
 use crate::ui::hotkey_editor::HotkeyEditor;
 use crate::ui::toasts::{Toast, ToastExpiry, draw_toasts, push_toast};
 use crate::ui::{GlassStatus, Look, mixer, settings_view, theme};
@@ -112,9 +112,54 @@ impl GlassPolicy {
     }
 }
 
+mod preview;
+
+#[derive(Clone)]
+pub enum Profile {
+    Live(SettingsStore),
+    /// Explicit, service-free preview. No path exists to load from or save to.
+    Preview {
+        pattern: bool,
+        scale: Option<f32>,
+        replay: bool,
+        simulate: Simulate,
+    },
+}
+
+/// Windows preferences that the preview pretends to see. The system itself is never changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Simulate {
+    pub high_contrast: bool,
+    pub no_animations: bool,
+    pub no_transparency: bool,
+    /// A Windows version without system backdrops.
+    pub no_backdrop: bool,
+}
+
+impl Profile {
+    fn store(&self) -> Option<&SettingsStore> {
+        match self {
+            Self::Live(store) => Some(store),
+            Self::Preview { .. } => None,
+        }
+    }
+
+    fn system_prefs(&self) -> SystemPrefs {
+        let prefs = SystemPrefs::read();
+        let Self::Preview { simulate, .. } = *self else { return prefs };
+        SystemPrefs {
+            transparency: prefs.transparency && !simulate.no_transparency,
+            animations: prefs.animations && !simulate.no_animations,
+            high_contrast: prefs.high_contrast || simulate.high_contrast,
+            build: if simulate.no_backdrop { 19045 } else { prefs.build },
+            ..prefs
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct StartOptions {
-    pub store: SettingsStore,
+    pub profile: Profile,
     pub settings: Settings,
     pub load_error: Option<String>,
     /// Start with only the tray icon.
@@ -170,7 +215,8 @@ pub struct MixerApp {
     hotkey_editor: HotkeyEditor,
     preset_editor: crate::ui::presets::PresetEditor,
     last_hotkey_errors: Vec<String>,
-    store: SettingsStore,
+    profile: Profile,
+    replay: Option<Receiver<egui::Event>>,
     settings: Settings,
     settings_seen: Settings,
     save_schedule: SaveSchedule,
@@ -178,6 +224,7 @@ pub struct MixerApp {
     prefs_checked: Instant,
     support: Support,
     backdrop_key: Option<(Option<Backdrop>, bool)>,
+    check_backdrop_on_show: bool,
     applied: Option<Applied>,
     backdrop_rejection: BackdropRejection,
     hwnd: Option<Hwnd>,
@@ -228,28 +275,40 @@ impl MixerApp {
             log::warn!("couldn't restore the window position: {e}");
         }
 
-        let audio = AudioHandle::start_with_profile(opts.store.path().parent().map(std::path::Path::to_path_buf));
+        let live = opts.profile.store().is_some();
+        if let Profile::Preview { scale: Some(scale), .. } = opts.profile {
+            let native = cc.winit_window().map_or(1.0, |w| w.scale_factor() as f32);
+            ctx.set_zoom_factor(scale / native);
+        }
+        let audio = match opts.profile.store() {
+            Some(store) => AudioHandle::start_with_profile(store.path().parent().map(std::path::Path::to_path_buf)),
+            None => preview::audio(),
+        };
         audio.send(crate::audio::Command::SetPresetRules(opts.settings.presets.clone()));
         send_audio_preferences(&audio, &opts.settings);
         {
             let ctx = ctx.clone();
             audio.add_listener(move || ctx.request_repaint());
         }
-        let icons = {
+        let icons = if live {
             let ctx = ctx.clone();
             IconService::start(move || ctx.request_repaint())
+        } else {
+            IconService::detached()
         };
         let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
         // `--exit` (used by the uninstaller) takes the same path as the tray's Exit.
-        let exit_listener = {
+        let exit_listener = if live {
             let (tx, ctx) = (tray_tx.clone(), ctx.clone());
             ExitListener::start(move || {
                 let _ = tx.send(TrayAction::Exit);
                 ctx.request_repaint();
             })
+        } else {
+            None
         };
         let mut toasts = Vec::new();
-        let tray = match hwnd {
+        let tray = match hwnd.filter(|_| live) {
             Some(h) => match Tray::create(h, audio.clone(), tray_tx, ctx.clone()) {
                 Ok(t) => Some(t),
                 Err(e) => {
@@ -297,7 +356,7 @@ impl MixerApp {
             window::set_cloaked(h, true);
         }
 
-        let prefs = SystemPrefs::read();
+        let prefs = opts.profile.system_prefs();
         let support = Support::for_build(prefs.build);
         log::info!(
             "Windows build {}, backdrop support {:?}, dark={}, transparency={}, animations={}, high contrast={}",
@@ -321,7 +380,8 @@ impl MixerApp {
             hotkey_editor: HotkeyEditor::default(),
             preset_editor: crate::ui::presets::PresetEditor::default(),
             last_hotkey_errors: Vec::new(),
-            store: opts.store,
+            replay: matches!(opts.profile, Profile::Preview { replay: true, .. }).then(|| preview::replay(ctx.clone())),
+            profile: opts.profile,
             settings: opts.settings.clone(),
             settings_seen: opts.settings,
             save_schedule: SaveSchedule::default(),
@@ -329,6 +389,7 @@ impl MixerApp {
             prefs_checked: Instant::now(),
             support,
             backdrop_key: None,
+            check_backdrop_on_show: hwnd.is_some() && support == Support::Full,
             applied: None,
             backdrop_rejection: BackdropRejection::default(),
             hwnd,
@@ -340,7 +401,7 @@ impl MixerApp {
             view: View::Mixer,
             view_shown: View::Mixer,
             mixer: mixer::MixerState::default(),
-            login: startup::state(),
+            login: if live { startup::state() } else { LoginState::Disabled },
             toasts,
             confirm_route_reset: false,
             foreground: None,
@@ -416,7 +477,7 @@ impl MixerApp {
         }
         let glass = self.applied.is_some_and(|a| a.glass);
         let look = Look {
-            p: theme::palette(dark, glass, self.settings.accent, self.prefs.high_contrast),
+            p: theme::styled_palette(self.settings.style, dark, glass, self.settings.accent, self.prefs.high_contrast),
             m: theme::metrics(self.settings.density),
             icons: self.has_icon_font,
             tracking: self.settings.typeface == crate::settings::Typeface::Polaris,
@@ -426,19 +487,21 @@ impl MixerApp {
                 backdrop::set_border(h, self.support, &look.p);
             }
             if let Some(tray) = self.tray.as_ref() {
-                tray.set_palette(look.p);
+                tray.set_palette(tray_palette(&look.p, dark, self.settings.accent, self.prefs.high_contrast));
             }
         }
         self.look = look;
     }
 
     fn mark_dirty(&mut self) {
-        self.save_schedule.mark_dirty(Instant::now());
+        if self.profile.store().is_some() {
+            self.save_schedule.mark_dirty(Instant::now());
+        }
     }
 
     fn save_if_due(&mut self, ctx: &egui::Context, force: bool) {
-        let (wait, error) =
-            flush_save_if_due(&self.store, &self.settings, &mut self.save_schedule, Instant::now(), force);
+        let Some(store) = self.profile.store() else { return };
+        let (wait, error) = flush_save_if_due(store, &self.settings, &mut self.save_schedule, Instant::now(), force);
         if let Some(delay) = wait
             && !force
         {
@@ -533,7 +596,8 @@ impl MixerApp {
 
     /// Writes the preferences to a file in the exports folder and shows the folder.
     fn export_settings(&mut self) {
-        let dir = crate::transfer::exports_dir(self.store.path());
+        let Some(store) = self.profile.store() else { return };
+        let dir = crate::transfer::exports_dir(store.path());
         let text = crate::transfer::export(&self.settings, env!("CARGO_PKG_VERSION"));
         match crate::transfer::save(&dir, crate::transfer::EXPORT_PREFIX, Self::unix_now(), &text) {
             Ok(path) => {
@@ -566,7 +630,8 @@ impl MixerApp {
     /// backup, nothing is replaced.
     fn confirm_import(&mut self) {
         let Some((imported, _)) = self.transfer_ui.candidate.clone() else { return };
-        let dir = crate::transfer::exports_dir(self.store.path());
+        let Some(store) = self.profile.store() else { return };
+        let dir = crate::transfer::exports_dir(store.path());
         let backup = crate::transfer::export(&self.settings, env!("CARGO_PKG_VERSION"));
         match crate::transfer::save(&dir, crate::transfer::BACKUP_PREFIX, Self::unix_now(), &backup) {
             Ok(path) => {
@@ -626,7 +691,7 @@ impl MixerApp {
 
     /// The foreground watcher runs only while a focus rule exists.
     fn update_foreground_watch(&mut self) {
-        let wanted = !self.settings.focus_rules.is_empty() && !self.shut_down;
+        let wanted = self.profile.store().is_some() && !self.settings.focus_rules.is_empty() && !self.shut_down;
         if wanted == self.foreground.is_some() {
             return;
         }
@@ -668,8 +733,9 @@ impl MixerApp {
         }
         self.shut_down = true;
         self.exit_listener = None;
-        if self.save_schedule.due.take().is_some()
-            && let Err(e) = self.store.save(&self.settings)
+        if let Some(store) = self.profile.store()
+            && self.save_schedule.due.take().is_some()
+            && let Err(e) = store.save(&self.settings)
         {
             log::error!("saving settings on exit failed: {e}");
         }
@@ -827,6 +893,20 @@ fn record_window_geometry(
 }
 
 impl eframe::App for MixerApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(events) = &self.replay {
+            // Only scripted previews replace pointer input. Native close and resize still work.
+            raw.events.clear();
+            if let Ok(event) = events.try_recv() {
+                log::info!("preview pass={} ppp={} {event:?}", ctx.cumulative_pass_nr(), ctx.pixels_per_point());
+                raw.events.push(event);
+                if !events.is_empty() {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
     /// Runs before every frame and also while the window is hidden (on repaint
     /// requests from the audio engine, tray or icon threads).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -929,7 +1009,7 @@ impl eframe::App for MixerApp {
         let notified = self.appearance_watch.as_ref().is_some_and(window::AppearanceWatch::take_changed);
         if notified || (shown && self.prefs_checked.elapsed() >= PREFS_INTERVAL) {
             self.prefs_checked = Instant::now();
-            let prefs = SystemPrefs::read();
+            let prefs = self.profile.system_prefs();
             if prefs != self.prefs {
                 log::info!("system preferences changed: {prefs:?}");
                 self.prefs = prefs;
@@ -940,6 +1020,17 @@ impl eframe::App for MixerApp {
             ctx.request_repaint_after(PREFS_INTERVAL);
         }
         self.track_window(ctx, shown);
+        // The first successful DWM write can predate the first visible frame.
+        // Invalidate a stale request once. Keep policy and rejection gates intact.
+        if shown && self.check_backdrop_on_show {
+            self.check_backdrop_on_show = false;
+            if let (Some(hwnd), Some(applied)) = (self.hwnd, self.applied)
+                && backdrop::changed_on_show(hwnd, applied)
+            {
+                log::info!("backdrop changed during first show, reapplying window policy");
+                self.backdrop_key = None;
+            }
+        }
         self.refresh_look(ctx);
         self.save_if_due(ctx, false);
 
@@ -949,11 +1040,14 @@ impl eframe::App for MixerApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         use crate::ui::widgets::{Symbol, WindowControlsState, top_dock_menu, window_controls};
 
         let look = self.look;
         ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, look.p.base);
+        if let Profile::Preview { pattern: true, .. } = self.profile {
+            preview::paint_pattern(ui, look.p.dark);
+        }
         let snapshot = self.audio.snapshot();
         let meters = self.audio.meters();
         if let Some(imported) = self.import_to_apply.take() {
@@ -979,6 +1073,9 @@ impl eframe::App for MixerApp {
             (window_controls(ui, bar.lights_center, state.maximized), state)
         });
         let margin = Margin { top: bar.content_top as i8, ..Margin::same(look.m.pad as i8) };
+        let clear =
+            crate::ui::clear_controls::eligible(&self.settings, &look.p, self.glass_status(), frame.gl().is_some());
+        let controls = crate::ui::clear_controls::Pass::begin(ui, &look.p, clear);
         let dock = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let look = self.look;
@@ -1002,8 +1099,8 @@ impl eframe::App for MixerApp {
                 match self.view {
                     View::Devices => self.audio.send(crate::audio::Command::LoadDevices),
                     // Task Manager can change the launch-at-login state behind our back.
-                    View::Settings => self.login = startup::state(),
-                    View::Mixer | View::Presets => {}
+                    View::Settings if self.profile.store().is_some() => self.login = startup::state(),
+                    View::Mixer | View::Presets | View::Settings => {}
                 }
             }
             ui.add_space(look.m.gap);
@@ -1058,12 +1155,12 @@ impl eframe::App for MixerApp {
                             transfer: &mut self.transfer_ui,
                             audio: &self.audio,
                             icons: &mut self.icons,
-                            settings_path: self.store.path(),
+                            settings_path: self.profile.store().map_or(std::path::Path::new(""), SettingsStore::path),
                             hotkeys: self.hotkeys.as_ref(),
                             hotkey_editor: &mut self.hotkey_editor,
                             errors: &mut errors,
                         };
-                        match settings_view::show(ui, &mut cx) {
+                        match settings_view::show_page(ui, &mut cx, self.profile.store().is_none()) {
                             settings_view::Outcome::Back => self.view = View::Mixer,
                             settings_view::Outcome::SaveDiagnostics => save_report = true,
                             settings_view::Outcome::CopyDiagnostics => copy_report = true,
@@ -1086,6 +1183,7 @@ impl eframe::App for MixerApp {
             });
             dock.inner
         });
+        self.finish_title_bar(ui, &bar, lights.as_ref().map(|(r, s)| (r, *s)), dock.inner);
 
         if self.settings != self.settings_seen {
             if self.settings.presets != self.settings_seen.presets {
@@ -1134,8 +1232,9 @@ impl eframe::App for MixerApp {
         if import_now {
             self.confirm_import();
         }
-        self.finish_title_bar(ui, &bar, lights.as_ref().map(|(r, s)| (r, *s)), dock.inner);
         draw_toasts(ui, &mut self.toasts, &look);
+        // Last, so that an open list can also hide a message behind it.
+        controls.finish(ui);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1166,6 +1265,11 @@ fn forget_import_drafts(
     *presets = crate::ui::presets::PresetEditor::default();
 }
 
+/// The tray menu always sits on an opaque menu surface.
+fn tray_palette(p: &theme::Palette, dark: bool, accent: Accent, high_contrast: bool) -> theme::Palette {
+    if p.material == theme::Material::Classic { *p } else { theme::palette(dark, false, accent, high_contrast) }
+}
+
 /// Applies the egui style unless this exact look and animation preference is
 /// already applied. Returns whether it was applied.
 fn apply_style_if_changed(ctx: &egui::Context, seen: &mut Option<(Look, bool)>, look: Look, animations: bool) -> bool {
@@ -1181,7 +1285,7 @@ fn apply_style_if_changed(ctx: &egui::Context, seen: &mut Option<(Look, bool)>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Density;
+    use crate::settings::{Accent, Density, Style};
 
     fn acrylic_policy() -> GlassPolicy {
         GlassPolicy {
@@ -1197,6 +1301,55 @@ mod tests {
             force_opaque: false,
             transparency: true,
         }
+    }
+
+    #[test]
+    fn preview_full_app_has_no_live_services_or_profile_writes() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let opts = StartOptions {
+            profile: Profile::Preview { pattern: false, scale: None, replay: false, simulate: Simulate::default() },
+            settings: Settings::default(),
+            load_error: None,
+            hidden: false,
+            restored_position: None,
+            force_opaque: false,
+        };
+        let mut app = MixerApp::new(&cc, opts);
+        app.mark_dirty();
+        assert!(app.profile.store().is_none() && app.save_schedule.due.is_none());
+        assert!(app.foreground.is_none() && app.tray.is_none() && app.hotkeys.is_none() && app.exit_listener.is_none());
+        let snap = app.audio.snapshot();
+        assert_eq!(snap.apps.len(), 2);
+        assert_eq!(snap.input.as_ref().unwrap().volume, 0.65);
+        assert_eq!(snap.output.as_ref().unwrap().volume, 0.57);
+        app.shutdown();
+    }
+
+    #[test]
+    fn simulated_preferences_reach_every_solid_fallback_and_nothing_else() {
+        let prefs = |simulate| Profile::Preview { pattern: false, scale: None, replay: false, simulate }.system_prefs();
+        let real = SystemPrefs::read();
+        assert_eq!(prefs(Simulate::default()), real);
+        for (simulate, expected) in [
+            (Simulate { high_contrast: true, ..Default::default() }, GlassStatus::HighContrast),
+            (Simulate { no_transparency: true, ..Default::default() }, GlassStatus::TransparencyOff),
+            (Simulate { no_backdrop: true, ..Default::default() }, GlassStatus::Unsupported),
+        ] {
+            let seen = prefs(simulate);
+            let policy = acrylic_policy();
+            let policy = GlassPolicy {
+                key: BackdropRetryKey { high_contrast: simulate.high_contrast, build: seen.build, ..policy.key },
+                support: Support::for_build(if simulate.no_backdrop { seen.build } else { 22621 }),
+                transparency: !simulate.no_transparency,
+                ..policy
+            };
+            assert_eq!((seen.high_contrast, seen.dark), (real.high_contrast || simulate.high_contrast, real.dark));
+            assert_eq!(seen.transparency, real.transparency && !simulate.no_transparency);
+            assert_eq!(policy.status(&BackdropRejection::default()), expected);
+        }
+        let still = prefs(Simulate { no_animations: true, ..Default::default() });
+        assert_eq!(still, SystemPrefs { animations: false, ..real });
     }
 
     #[test]
@@ -1353,6 +1506,44 @@ mod tests {
         let (mut mixer, mut hotkeys) = (mixer::MixerState::default(), HotkeyEditor::default());
         forget_import_drafts(&mut mixer, &mut hotkeys, &mut editor);
         assert_eq!(rename_fields(&mut editor), 0, "an import must not keep an old rename draft");
+    }
+
+    #[test]
+    fn changing_only_style_reapplies_egui_style_once() {
+        let h = crate::ui::test_support::Harness::new(Density::Comfortable);
+        let classic = Look { p: theme::styled_palette(Style::Classic, true, true, Accent::Violet, false), ..h.look };
+        let melted = Look { p: theme::styled_palette(Style::LiquidGlass, true, true, Accent::Violet, false), ..h.look };
+        assert_ne!(classic, melted);
+        let mut seen = None;
+        assert!(apply_style_if_changed(&h.ctx, &mut seen, classic, true));
+        assert_eq!(h.ctx.global_style().visuals.hyperlink_color, classic.p.accent_text);
+        assert!(!apply_style_if_changed(&h.ctx, &mut seen, classic, true));
+        assert!(apply_style_if_changed(&h.ctx, &mut seen, melted, true));
+        assert_eq!(h.ctx.global_style().visuals.hyperlink_color, melted.p.accent_text);
+        assert!(!apply_style_if_changed(&h.ctx, &mut seen, melted, true));
+    }
+
+    #[test]
+    fn tray_palette_is_opaque_classic_for_melted_materials() {
+        for dark in [false, true] {
+            for glass in [false, true] {
+                for accent in Accent::ALL {
+                    for high_contrast in [false, true] {
+                        let p = theme::styled_palette(Style::LiquidGlass, dark, glass, accent, high_contrast);
+                        let tray = tray_palette(&p, dark, accent, high_contrast);
+                        if p.material == theme::Material::Classic {
+                            assert_eq!(tray, p);
+                            continue;
+                        }
+                        assert_eq!(tray, theme::palette(dark, false, accent, high_contrast));
+                        assert!(!tray.glass);
+                        assert_eq!(tray.base.a(), 255);
+                        assert_eq!(tray.card.a(), 255);
+                        assert_eq!(tray.dock.a(), 255);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

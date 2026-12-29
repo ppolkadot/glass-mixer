@@ -1,14 +1,15 @@
 //! Settings page: appearance, behaviour, audio and about.
 
+use super::clear_controls as controls;
 use super::hotkey_editor::HotkeyEditor;
-use super::widgets::{self, Symbol, card, icon_button, segmented, semibold, toggle_row};
+use super::widgets::{self, Scrim, Symbol, card, icon_button, segmented, semibold, toggle_row};
 use super::{GlassStatus, Look, theme};
 use crate::audio::{AudioHandle, Command};
 use crate::platform::backdrop::Support;
 use crate::platform::hotkeys::HotkeyService;
 use crate::platform::icons::IconService;
 use crate::platform::startup::{self, LoginState};
-use crate::settings::{Accent, Backdrop, DEFAULT_HEIGHT, DEFAULT_WIDTH, Density, Settings, ThemeMode, Typeface};
+use crate::settings::{Accent, Backdrop, DEFAULT_HEIGHT, DEFAULT_WIDTH, Density, Settings, Style, ThemeMode, Typeface};
 use egui::{Align, Key, Layout, RichText, Sense, Stroke, Ui, Vec2, ViewportCommand};
 use std::path::Path;
 
@@ -57,14 +58,20 @@ pub struct SettingsCtx<'a> {
 }
 
 pub fn show(ui: &mut Ui, cx: &mut SettingsCtx) -> Outcome {
+    show_page(ui, cx, false)
+}
+
+pub(crate) fn show_page(ui: &mut Ui, cx: &mut SettingsCtx, preview: bool) -> Outcome {
     let look = *cx.look;
     let mut outcome = Outcome::None;
-    ui.horizontal(|ui| {
+    let scrim = Scrim::begin(ui, &look.p);
+    let header = ui.horizontal(|ui| {
         if icon_button(ui, &look, Symbol::ChevronLeft, "Back to mixer (Esc)", None).clicked() {
             outcome = Outcome::Back;
         }
         ui.label(RichText::new("Settings").font(semibold(18.0)));
     });
+    scrim.end(ui, &look, header.response.rect);
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         outcome = Outcome::Back;
     }
@@ -72,6 +79,10 @@ pub fn show(ui: &mut Ui, cx: &mut SettingsCtx) -> Outcome {
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         section(ui, &look, "Appearance", |ui| appearance(ui, cx));
+        if preview {
+            ui.label("Preview uses sample audio. Changes stay in memory.");
+            return;
+        }
         section(ui, &look, "Behavior", |ui| behavior(ui, cx));
         section(ui, &look, "Audio", |ui| audio(ui, cx));
         section(ui, &look, "Global shortcuts", |ui| {
@@ -101,7 +112,9 @@ pub fn show(ui: &mut Ui, cx: &mut SettingsCtx) -> Outcome {
 }
 
 fn section(ui: &mut Ui, look: &Look, title: &str, body: impl FnOnce(&mut Ui)) {
-    ui.label(RichText::new(title).font(semibold(13.0)).color(look.p.text_muted));
+    let scrim = Scrim::begin(ui, &look.p);
+    let label = ui.label(RichText::new(title).font(semibold(13.0)).color(look.p.text_muted));
+    scrim.end(ui, look, label.rect);
     ui.add_space(6.0);
     let inner = card(look).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -115,7 +128,7 @@ fn section(ui: &mut Ui, look: &Look, title: &str, body: impl FnOnce(&mut Ui)) {
 fn labeled(ui: &mut Ui, look: &Look, label: &str, control: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(32.0);
-        ui.label(RichText::new(label).color(if ui.is_enabled() { look.p.text } else { look.p.text_muted }));
+        ui.label(RichText::new(label).color(if ui.is_enabled() { look.p.text } else { look.p.text_disabled }));
         ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
 }
@@ -132,6 +145,18 @@ fn backdrop_selector(ui: &mut Ui, look: &Look, s: &mut Settings, status: GlassSt
 fn appearance(ui: &mut Ui, cx: &mut SettingsCtx) {
     let look = *cx.look;
     let s = &mut *cx.settings;
+    labeled(ui, &look, "Style", |ui| {
+        segmented(ui, &look, &mut s.style, &[(Style::Classic, "Classic"), (Style::LiquidGlass, "Melted Glass")], 210.0);
+    });
+    if s.style == Style::LiquidGlass && cx.glass != GlassStatus::Active {
+        let note = if cx.glass == GlassStatus::HighContrast {
+            "Windows high contrast colors replace Melted Glass.".to_owned()
+        } else {
+            let description = cx.glass.description().trim_end_matches('.');
+            format!("Melted Glass is using solid colors. {description}.")
+        };
+        ui.add(egui::Label::new(RichText::new(note).small().color(look.p.text_muted)).wrap());
+    }
     labeled(ui, &look, "Theme", |ui| {
         segmented(
             ui,
@@ -143,11 +168,7 @@ fn appearance(ui: &mut Ui, cx: &mut SettingsCtx) {
     });
     toggle_row(ui, &look, &mut s.glass, "Glass effect", Some(cx.glass.description()));
     backdrop_selector(ui, &look, s, cx.glass, cx.support);
-    labeled(ui, &look, "Accent", |ui| {
-        for accent in Accent::ALL.iter().rev() {
-            swatch(ui, &look, &mut s.accent, *accent);
-        }
-    });
+    labeled(ui, &look, "Accent", |ui| accents(ui, &look, &mut s.accent));
     widgets::row_divider(ui, &look);
     labeled(ui, &look, "Typeface", |ui| {
         segmented(ui, &look, &mut s.typeface, &[(Typeface::Polaris, "Polaris"), (Typeface::System, "Windows")], 210.0);
@@ -165,28 +186,56 @@ fn appearance(ui: &mut Ui, cx: &mut SettingsCtx) {
         if cx.software_renderer { "Paused while software rendering is active" } else { "Show live audio levels" };
     toggle_row(ui, &look, &mut s.show_meters, "Level meters", Some(meters));
     widgets::row_divider(ui, &look);
-    if widgets::scroll_on_focus(ui.button("Use recommended window size (480 × 720)")).clicked() {
+    if widgets::scroll_on_focus(controls::button(ui, "Use recommended window size (480 × 720)")).clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(DEFAULT_WIDTH, DEFAULT_HEIGHT)));
     }
+    let description = if s.glass && cx.glass == GlassStatus::Active {
+        "On by default in both styles. Turn off for standard controls."
+    } else {
+        "Applies to both styles when the Glass effect is active."
+    };
+    toggle_row(ui, &look, &mut s.beta_refraction, "Refractive controls (beta)", Some(description));
 }
 
-fn swatch(ui: &mut Ui, look: &Look, current: &mut Accent, accent: Accent) {
-    let size = 24.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let selected = *current == accent;
-    if response.clicked() {
-        *current = accent;
-    }
+const SWATCH: f32 = 24.0;
+
+fn accents(ui: &mut Ui, look: &Look, current: &mut Accent) {
+    // Two rows of seven also fit the narrowest window. Tab follows the drawn order.
+    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let width = 7.0 * SWATCH + 6.0 * ui.spacing().item_spacing.x;
+        let mut swatches = Vec::with_capacity(Accent::ALL.len());
+        for row in Accent::ALL.chunks(7) {
+            ui.allocate_ui_with_layout(Vec2::new(width, SWATCH), Layout::left_to_right(Align::Center), |ui| {
+                for accent in row {
+                    let (_, response) = ui.allocate_exact_size(Vec2::splat(SWATCH), Sense::click());
+                    if response.clicked() {
+                        *current = *accent;
+                    }
+                    swatches.push((*accent, response));
+                }
+            });
+        }
+        // Drawn once the click is known, so the mark moves within the frame that commits it.
+        for (accent, response) in swatches {
+            swatch(ui, look, response, accent, *current == accent);
+        }
+    });
+}
+
+fn swatch(ui: &Ui, look: &Look, response: egui::Response, accent: Accent, selected: bool) {
+    let (size, rect) = (SWATCH, response.rect);
     let color = theme::accent_color(accent, look.p.dark);
     let painter = ui.painter();
-    painter.circle_filled(rect.center(), size / 2.0 - 3.5, color);
+    let edge = widgets::accent_stroke(theme::accent_edge(accent, look.p.dark));
+    painter.circle(rect.center(), size / 2.0 - 3.5, color, edge);
     if selected {
         painter.circle_stroke(rect.center(), size / 2.0 - 1.0, Stroke::new(1.75, look.p.text));
         widgets::paint_symbol(
             painter,
             egui::Rect::from_center_size(rect.center(), Vec2::splat(10.0)),
             Symbol::Checkmark,
-            look.p.on_accent,
+            theme::on_accent(accent, look.p.dark),
         );
     } else if response.hovered() {
         painter.circle_stroke(rect.center(), size / 2.0 - 1.0, Stroke::new(1.5, look.p.text_muted));
@@ -257,7 +306,7 @@ fn audio(ui: &mut Ui, cx: &mut SettingsCtx) {
     mic_ducking(ui, cx);
     widgets::row_divider(ui, &look);
     ui.horizontal_wrapped(|ui| {
-        if widgets::scroll_on_focus(ui.button("Refresh audio devices"))
+        if widgets::scroll_on_focus(controls::button(ui, "Refresh audio devices"))
             .on_hover_text("Reconnect to all devices and audio sessions")
             .clicked()
         {
@@ -343,7 +392,7 @@ fn backup(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
         )
         .wrap(),
     );
-    if widgets::scroll_on_focus(ui.button("Export settings")).clicked() {
+    if widgets::scroll_on_focus(controls::button(ui, "Export settings")).clicked() {
         *outcome = Outcome::ExportSettings;
     }
     widgets::row_divider(ui, &look);
@@ -358,7 +407,7 @@ fn backup(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
         widgets::set_name(ui, &field, "Path of the settings file to import");
         widgets::scroll_on_focus(field).labelled_by(label.id);
         let ready = !cx.transfer.path.trim().is_empty();
-        if widgets::scroll_on_focus(ui.add_enabled(ready, egui::Button::new("Check file"))).clicked() {
+        if widgets::scroll_on_focus(controls::add_button(ui, ready, egui::Button::new("Check file"))).clicked() {
             *outcome = Outcome::CheckImport;
         }
     });
@@ -372,10 +421,10 @@ fn backup(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
             ui.add(egui::Label::new(RichText::new(line).small()).wrap());
         }
         ui.horizontal_wrapped(|ui| {
-            if widgets::scroll_on_focus(ui.button("Import and replace my settings")).clicked() {
+            if widgets::scroll_on_focus(controls::button(ui, "Import and replace my settings")).clicked() {
                 *outcome = Outcome::ApplyImport;
             }
-            cancel = widgets::scroll_on_focus(ui.button("Cancel")).clicked();
+            cancel = widgets::scroll_on_focus(controls::button(ui, "Cancel")).clicked();
         });
     }
     if cancel {
@@ -388,7 +437,7 @@ fn backup(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
 fn app_device_reset(ui: &mut Ui, cx: &mut SettingsCtx) {
     let look = *cx.look;
     if !*cx.confirm_route_reset {
-        if widgets::scroll_on_focus(ui.button("Reset all app devices…"))
+        if widgets::scroll_on_focus(controls::button(ui, "Reset all app devices…"))
             .on_hover_text("Make every app follow the system default output and input again")
             .clicked()
         {
@@ -406,13 +455,13 @@ fn app_device_reset(ui: &mut Ui, cx: &mut SettingsCtx) {
         .wrap(),
     );
     ui.horizontal_wrapped(|ui| {
-        let confirm = widgets::scroll_on_focus(ui.button("Reset all apps"));
+        let confirm = widgets::scroll_on_focus(controls::button(ui, "Reset all apps"));
         widgets::set_name(ui, &confirm, "Confirm: reset the device choice of all apps");
         if confirm.clicked() {
             cx.audio.send(Command::ResetAllAppDevices);
             *cx.confirm_route_reset = false;
         }
-        if widgets::scroll_on_focus(ui.button("Cancel")).clicked() {
+        if widgets::scroll_on_focus(controls::button(ui, "Cancel")).clicked() {
             *cx.confirm_route_reset = false;
         }
     });
@@ -433,10 +482,10 @@ fn about(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
         .wrap(),
     );
     ui.horizontal_wrapped(|ui| {
-        if widgets::scroll_on_focus(ui.button("Save diagnostic report")).clicked() {
+        if widgets::scroll_on_focus(controls::button(ui, "Save diagnostic report")).clicked() {
             *outcome = Outcome::SaveDiagnostics;
         }
-        if widgets::scroll_on_focus(ui.button("Copy report")).clicked() {
+        if widgets::scroll_on_focus(controls::button(ui, "Copy report")).clicked() {
             *outcome = Outcome::CopyDiagnostics;
         }
     });
@@ -447,7 +496,7 @@ fn about(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
         egui::Label::new(RichText::new(cx.settings_path.display().to_string()).small().color(look.p.text_muted)).wrap(),
     );
     if let Some(dir) = dir
-        && widgets::scroll_on_focus(ui.button("Open settings folder")).clicked()
+        && widgets::scroll_on_focus(controls::button(ui, "Open settings folder")).clicked()
     {
         let _ = std::fs::create_dir_all(&dir);
         if let Err(e) = crate::platform::window::open_folder(&dir) {
@@ -460,7 +509,7 @@ fn about(ui: &mut Ui, cx: &mut SettingsCtx, outcome: &mut Outcome) {
 mod tests {
     use super::*;
     use crate::platform::hotkeys::{HotkeyAction, HotkeyBinding};
-    use crate::settings::MIN_WIDTH;
+    use crate::settings::{MIN_WIDTH, Style};
     use crate::ui::test_support::{Harness, past_right_edge, unnamed};
     use std::time::{Duration, Instant};
 
@@ -556,6 +605,277 @@ mod tests {
         (width, frame)
     }
 
+    fn render_appearance(
+        harness: &Harness,
+        width: f32,
+        settings: &mut Settings,
+        glass: GlassStatus,
+        events: Vec<egui::Event>,
+    ) -> crate::ui::test_support::Frame {
+        let look = harness.look;
+        let (audio, mut icons, mut editor) =
+            (AudioHandle::detached(), IconService::detached(), HotkeyEditor::default());
+        let (mut login, mut errors) = (LoginState::Disabled, Vec::new());
+        let path = std::path::PathBuf::from(r"C:\settings.json");
+        harness.run_with_events(width, 600.0, events, |ui| {
+            let mut cx = SettingsCtx {
+                look: &look,
+                settings: &mut *settings,
+                login: &mut login,
+                glass,
+                support: Support::Full,
+                software_renderer: false,
+                can_switch_default: true,
+                can_route_apps: true,
+                confirm_route_reset: &mut false,
+                transfer: &mut TransferUi::default(),
+                audio: &audio,
+                icons: &mut icons,
+                settings_path: &path,
+                hotkeys: None,
+                hotkey_editor: &mut editor,
+                errors: &mut errors,
+            };
+            appearance(ui, &mut cx);
+        })
+    }
+
+    #[test]
+    fn beta_refraction_switch_is_named_fits_and_changes_only_its_shared_preference() {
+        let label = "Refractive controls (beta)";
+        for (density, style) in [Density::Comfortable, Density::Compact]
+            .into_iter()
+            .flat_map(|d| [Style::Classic, Style::LiquidGlass].map(|s| (d, s)))
+        {
+            let h = Harness::new(density);
+            let width = MIN_WIDTH - 2.0 * h.look.m.pad;
+            let mut settings = Settings { density, style, ..Default::default() };
+            let render = |s: &mut Settings, events| render_appearance(&h, width, s, GlassStatus::Active, events);
+            let frame = render(&mut settings, vec![]);
+            let switch = frame.widgets.iter().find(|w| w.name == label).expect("beta switch");
+            assert_eq!(switch.role, egui::accesskit::Role::CheckBox);
+            assert!(switch.has_description && !switch.disabled);
+            assert!(frame.content_right <= width + 0.5);
+            let pos = switch.bounds.unwrap().center();
+            let mut expected = serde_json::to_value(&settings).unwrap();
+            for enabled in [false, true] {
+                for pressed in [true, false] {
+                    render(
+                        &mut settings,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                expected["beta_refraction"] = enabled.into();
+                assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+            }
+            let off = render_appearance(&h, width, &mut settings, GlassStatus::TransparencyOff, vec![]);
+            assert!(off.widgets.iter().any(|w| w.name == label && w.has_description));
+        }
+    }
+
+    #[test]
+    fn the_style_row_is_named_and_fits_narrowest_and_compact_layouts() {
+        for density in [Density::Comfortable, Density::Compact] {
+            let harness = Harness::new(density);
+            let look = harness.look;
+            let width = MIN_WIDTH - 2.0 * look.m.pad;
+            let mut settings = Settings { style: Style::LiquidGlass, ..Settings::default() };
+            let frame = render_appearance(&harness, width, &mut settings, GlassStatus::TransparencyOff, Vec::new());
+            let nameless: Vec<_> =
+                unnamed(&frame.widgets).iter().map(|w| format!("{:?} {:?}", w.role, w.bounds)).collect();
+            assert!(nameless.is_empty(), "{density:?}: controls without an accessible name: {nameless:#?}");
+            let clipped: Vec<_> = past_right_edge(&frame.widgets, width)
+                .iter()
+                .map(|w| format!("{:?} '{}' {:?}", w.role, w.name, w.bounds))
+                .collect();
+            assert!(clipped.is_empty(), "{density:?}: controls past the right edge ({width}): {clipped:#?}");
+            assert!(
+                frame.content_right <= width + 0.5,
+                "{density:?}: appearance content reaches {} in a {width}-wide layout",
+                frame.content_right
+            );
+            let names: Vec<&str> = frame.widgets.iter().map(|w| w.name.as_str()).collect();
+            for expected in [
+                "Style",
+                "Classic",
+                "Melted Glass",
+                "Theme",
+                "System",
+                "Light",
+                "Dark",
+                "Melted Glass is using solid colors. Windows transparency is off; using a solid background.",
+            ] {
+                assert!(names.contains(&expected), "{density:?}: missing {expected:?} in {names:?}");
+            }
+            let y = |name: &str| {
+                frame.widgets.iter().find(|w| w.name == name).and_then(|w| w.bounds).expect(name).center().y
+            };
+            assert!(y("Classic") < y("System"), "{density:?}: Style row must be above Theme");
+            assert!(y("Melted Glass") < y("System"), "{density:?}: Style row must be above Theme");
+        }
+    }
+
+    #[test]
+    fn clicking_melted_glass_changes_only_the_style() {
+        let harness = Harness::new(Density::Comfortable);
+        let look = harness.look;
+        let width = MIN_WIDTH - 2.0 * look.m.pad;
+        let mut settings =
+            Settings { theme: ThemeMode::Dark, accent: Accent::Teal, density: Density::Compact, ..Settings::default() };
+        let before = settings.clone();
+        let frame = render_appearance(&harness, width, &mut settings, GlassStatus::Active, Vec::new());
+        let pos = frame
+            .widgets
+            .iter()
+            .find(|w| w.name == "Melted Glass")
+            .and_then(|w| w.bounds)
+            .expect("Melted Glass")
+            .center();
+        for pressed in [true, false] {
+            render_appearance(
+                &harness,
+                width,
+                &mut settings,
+                GlassStatus::Active,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(settings, Settings { style: Style::LiquidGlass, ..before }, "only style changes");
+    }
+
+    #[test]
+    fn fourteen_accents_form_two_reachable_rows_and_each_can_be_picked() {
+        for density in [Density::Comfortable, Density::Compact] {
+            let harness = Harness::new(density);
+            let width = MIN_WIDTH - 2.0 * harness.look.m.pad;
+            let mut settings = Settings::default();
+            let frame = render_appearance(&harness, width, &mut settings, GlassStatus::Active, Vec::new());
+            assert!(past_right_edge(&frame.widgets, width).is_empty(), "the accent rows overflow {width}");
+            let swatches: Vec<_> = frame.widgets.iter().filter(|w| w.name.ends_with(" accent")).collect();
+            let names: Vec<_> = swatches.iter().map(|w| w.name.clone()).collect();
+            assert_eq!(names, Accent::ALL.map(|a| format!("{} accent", a.label())), "reading order");
+            let rects: Vec<_> = swatches.iter().map(|w| w.bounds.expect("bounds")).collect();
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.width() >= 24.0 && a.height() >= 24.0, "{} is too small to hit", names[i]);
+                assert!(rects[i + 1..].iter().all(|b| !a.intersects(*b)), "{} overlaps another swatch", names[i]);
+                assert_eq!(a.top(), rects[i / 7 * 7].top(), "{}", names[i]);
+                assert_eq!(a.left(), rects[i % 7].left(), "{}", names[i]);
+                assert!(i % 7 == 0 || rects[i - 1].right() <= a.left(), "{} is drawn out of order", names[i]);
+            }
+            for (accent, rect) in Accent::ALL.into_iter().zip(rects) {
+                for pressed in [true, false] {
+                    let pos = rect.center();
+                    let press = egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let events = vec![egui::Event::PointerMoved(pos), press];
+                    render_appearance(&harness, width, &mut settings, GlassStatus::Active, events);
+                }
+                assert_eq!(settings, Settings { accent, ..Settings::default() }, "only the accent changes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_clicked_accent_is_the_only_marked_one_in_the_same_frame() {
+        let mut harness = Harness::new(Density::Comfortable);
+        for (from, to) in [(Accent::Violet, Accent::Orange), (Accent::Orange, Accent::Violet)] {
+            harness.look.p = theme::palette(true, false, from, false);
+            let look = harness.look;
+            let mut current = from;
+            let mut draw = |events: Vec<egui::Event>| {
+                harness.run_with_events_frames(300.0, 120.0, events, 1, |ui| accents(ui, &look, &mut current))
+            };
+            draw(vec![]);
+            let name = format!("{} accent", to.label());
+            let pos = draw(vec![]).widgets.iter().find(|w| w.name == name).unwrap().bounds.unwrap().center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            draw(vec![click(true)]);
+            let frame = draw(vec![click(false)]);
+            let marked: Vec<_> = frame
+                .widgets
+                .iter()
+                .filter(|w| w.toggled == Some(egui::accesskit::Toggled::True))
+                .map(|w| w.name.as_str())
+                .collect();
+            assert_eq!(marked, [name.as_str()], "from {from:?}");
+            assert_eq!(current, to);
+        }
+    }
+
+    #[test]
+    fn the_melted_glass_note_appears_for_each_non_active_glass_status() {
+        let harness = Harness::new(Density::Comfortable);
+        let look = harness.look;
+        let width = MIN_WIDTH - 2.0 * look.m.pad;
+        let is_note = |name: &str| name.contains("solid colors") || name.contains("replace Melted Glass");
+        for (status, expected) in [
+            (GlassStatus::TurnedOff, "Melted Glass is using solid colors. Using a solid background."),
+            (
+                GlassStatus::TransparencyOff,
+                "Melted Glass is using solid colors. Windows transparency is off; using a solid background.",
+            ),
+            (GlassStatus::HighContrast, "Windows high contrast colors replace Melted Glass."),
+            (GlassStatus::Unsupported, "Melted Glass is using solid colors. Unsupported on this version of Windows."),
+            (
+                GlassStatus::Rejected,
+                "Melted Glass is using solid colors. Windows rejected the backdrop. Using a solid background.",
+            ),
+            (
+                GlassStatus::RendererFallback,
+                "Melted Glass is using solid colors. Fallback renderer active; using a solid background.",
+            ),
+        ] {
+            let mut settings = Settings { style: Style::LiquidGlass, ..Settings::default() };
+            let frame = render_appearance(&harness, width, &mut settings, status, Vec::new());
+            let names: Vec<&str> = frame.widgets.iter().map(|w| w.name.as_str()).collect();
+            assert!(names.contains(&expected), "{status:?}: missing note {expected:?} in {names:?}");
+            assert!(!expected.contains(".."), "{status:?}: double full stop");
+            assert!(past_right_edge(&frame.widgets, width).is_empty(), "{status:?}: note overflows {width}");
+        }
+        let mut settings = Settings { style: Style::LiquidGlass, ..Settings::default() };
+        let frame = render_appearance(&harness, width, &mut settings, GlassStatus::Active, Vec::new());
+        assert!(!frame.widgets.iter().any(|w| is_note(&w.name)), "Active glass must not show the solid-colors note");
+        for status in [
+            GlassStatus::Active,
+            GlassStatus::TurnedOff,
+            GlassStatus::TransparencyOff,
+            GlassStatus::HighContrast,
+            GlassStatus::Unsupported,
+            GlassStatus::Rejected,
+            GlassStatus::RendererFallback,
+        ] {
+            let mut settings = Settings::default();
+            let frame = render_appearance(&harness, width, &mut settings, status, Vec::new());
+            assert!(!frame.widgets.iter().any(|w| is_note(&w.name)), "Classic must not show the note for {status:?}");
+        }
+    }
+
     #[test]
     fn resetting_every_app_device_needs_a_confirmation_that_fits() {
         let harness = crate::ui::test_support::Harness::new(Density::Comfortable);
@@ -630,7 +950,7 @@ mod tests {
         let (mut login, mut errors, mut settings) = (LoginState::Disabled, Vec::new(), Settings::default());
         let path = std::path::PathBuf::from(r"C:\settings.json");
         let seen = std::cell::RefCell::new(Vec::<&str>::new());
-        let mut render = |events: Vec<egui::Event>| {
+        let mut render_page = |events: Vec<egui::Event>, preview: bool| {
             harness.run_with_events(width, 3000.0, events, |ui| {
                 let mut cx = SettingsCtx {
                     look: &look,
@@ -650,7 +970,7 @@ mod tests {
                     hotkey_editor: &mut editor,
                     errors: &mut errors,
                 };
-                match show(ui, &mut cx) {
+                match show_page(ui, &mut cx, preview) {
                     Outcome::SaveDiagnostics => seen.borrow_mut().push("save"),
                     Outcome::CopyDiagnostics => seen.borrow_mut().push("copy"),
                     Outcome::Back => seen.borrow_mut().push("back"),
@@ -661,6 +981,7 @@ mod tests {
                 }
             })
         };
+        let mut render = |events| render_page(events, false);
         let frame = render(Vec::new());
         assert!(unnamed(&frame.widgets).is_empty());
         let click = |name: &str, frame: &crate::ui::test_support::Frame| {
@@ -683,6 +1004,26 @@ mod tests {
             assert_eq!(seen.borrow().last().copied(), Some(expected), "clicking {name}: {:?}", seen.borrow());
         }
         assert_eq!(*seen.borrow(), ["save", "copy"], "nothing else was triggered");
+
+        // The preview offers no way to reports, the clipboard or a settings file: neither by name
+        // nor behind any control that automation can press.
+        use egui::accesskit::{Action, ActionRequest, Role, TreeId};
+        seen.borrow_mut().clear();
+        let controls: Vec<_> = render_page(Vec::new(), true)
+            .widgets
+            .into_iter()
+            .filter(|w| !matches!(w.role, Role::Label | Role::Window | Role::GenericContainer | Role::ScrollView))
+            .collect();
+        assert!(controls.iter().any(|w| w.name == "Refractive controls (beta)"), "{controls:?}");
+        for word in ["report", "Export", "Import", "Check", "Launch", "folder", "Reset"] {
+            assert!(!controls.iter().any(|w| w.name.contains(word)), "{word} in the preview");
+        }
+        for target_node in controls.iter().map(|w| w.node) {
+            let request = ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node, data: None };
+            render_page(vec![egui::Event::AccessKitActionRequest(request)], true);
+        }
+        assert_eq!(*seen.borrow(), ["back"], "only the way back leaves the page");
+        assert_eq!(login, LoginState::Disabled);
     }
 
     #[test]

@@ -3,11 +3,11 @@
 //! keyboard-focusable, draw a visible focus ring, and report their role/value
 //! to screen readers via AccessKit.
 
-use super::Look;
-use super::theme::{self, Palette};
+use super::theme::{self, Material, Palette};
+use super::{Look, clear_controls};
 use crate::platform::fonts::{ICONS, SEMIBOLD};
 use egui::{
-    Align2, Color32, CornerRadius, EventFilter, FontFamily, FontId, Key, Pos2, Rect, Response, Sense, Stroke,
+    Align2, Color32, CornerRadius, EventFilter, FontFamily, FontId, Key, Pos2, Rect, Response, Sense, Shape, Stroke,
     StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, epaint::PathShape, epaint::PathStroke, pos2, vec2,
 };
 
@@ -313,7 +313,7 @@ pub fn count_label(n: usize, singular: &str, plural: &str) -> String {
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         egui::lerp(f32::from(a.r())..=f32::from(b.r()), t).round() as u8,
         egui::lerp(f32::from(a.g())..=f32::from(b.g()), t).round() as u8,
         egui::lerp(f32::from(a.b())..=f32::from(b.b()), t).round() as u8,
@@ -338,14 +338,46 @@ pub fn scroll_on_focus(response: Response) -> Response {
 }
 
 pub fn focus_ring(ui: &Ui, rect: Rect, response: &Response, p: &Palette, radius: u8) {
+    paint_focus_ring(ui, rect, response, p, radius);
+}
+
+fn paint_focus_ring(
+    ui: &Ui,
+    rect: Rect,
+    response: &Response,
+    p: &Palette,
+    radius: u8,
+) -> Option<egui::layers::ShapeIdx> {
     reveal_focused_control(response);
-    if response.has_focus() {
+    response.has_focus().then(|| {
         ui.painter().rect_stroke(
             rect.expand(2.0),
             CornerRadius::same(radius),
             Stroke::new(2.0, p.focus),
             StrokeKind::Outside,
-        );
+        )
+    })
+}
+
+/// A rounded backing behind text or controls that sit on the window background.
+pub struct Scrim(Option<egui::layers::ShapeIdx>);
+
+impl Scrim {
+    /// How far the backing reaches past its content.
+    const OUTSET: Vec2 = vec2(8.0, 4.0);
+
+    pub fn begin(ui: &Ui, p: &Palette) -> Self {
+        if p.scrim == Color32::TRANSPARENT { Self(None) } else { Self(Some(ui.painter().add(egui::Shape::Noop))) }
+    }
+
+    pub fn end(self, ui: &Ui, look: &Look, rect: Rect) {
+        if let Some(idx) = self.0 {
+            // Panels and scroll areas clip exactly at their content, which would cut off the rounded ends.
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(ui.clip_rect().expand2(Self::OUTSET));
+            let backing = rect.expand2(Self::OUTSET);
+            painter.set(idx, egui::Shape::rect_filled(backing, CornerRadius::same(look.m.radius_inner), look.p.scrim));
+        }
     }
 }
 
@@ -356,6 +388,7 @@ struct SliderPress {
     offset: f32,
     last_x: f32,
     pass: u64,
+    since: f64,
     track: Rect,
     scale: f32,
 }
@@ -372,6 +405,7 @@ fn slider_gesture_id() -> egui::Id {
 }
 
 pub(crate) fn cancel_slider_gesture(ctx: &egui::Context) {
+    clear_controls::volume::cancel(ctx);
     let id = slider_gesture_id();
     let owner = ctx.data_mut(|d| {
         let owner = d.get_temp::<SliderPress>(id).map(|press| press.id);
@@ -401,7 +435,9 @@ impl std::ops::Deref for SliderResponse {
 fn finish_slider_press(ui: &Ui, response: &Response, at: Pos2, pass: u64, now: f64) -> bool {
     use egui::PointerButton;
     let key = slider_gesture_id();
-    let clicked = response.interact_rect.contains(at) && response.clicked_by(PointerButton::Primary);
+    // A long hold is an adjustment, never the first half of a double-click reset.
+    let held = ui.ctx().data(|d| d.get_temp::<SliderPress>(key)).map_or(0.0, |press| now - press.since);
+    let clicked = held <= 0.8 && response.interact_rect.contains(at) && response.clicked_by(PointerButton::Primary);
     let double_clicked = response.double_clicked_by(PointerButton::Primary);
     ui.ctx().data_mut(|d| {
         d.remove::<SliderPress>(key);
@@ -533,6 +569,7 @@ fn slider_pointer(ui: &Ui, response: &Response, track: Rect, thumb_x: f32, enabl
             offset: if on_thumb { press.x - thumb_x } else { 0.0 },
             last_x: press.x,
             pass,
+            since: now,
             track,
             scale,
         });
@@ -718,15 +755,17 @@ impl<'a> Slider<'a> {
         let painter = ui.painter();
         let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
         let fill = if self.muted { p.text_muted.gamma_multiply(0.6) } else { p.accent };
-        painter.rect_filled(track, CornerRadius::same(3), fade(p.track));
+        let first = painter.rect_filled(track, CornerRadius::same(3), fade(p.track));
         let (a, b) = {
             let (x0, x1) = (to_x(self.origin), to_x(*self.value));
             (x0.min(x1), x0.max(x1))
         };
-        painter.rect_filled(
+        painter.rect(
             Rect::from_min_max(pos2(a, track.top()), pos2(b, track.bottom())),
             CornerRadius::same(3),
             fade(fill),
+            accent_stroke(if self.muted { Color32::TRANSPARENT } else { fade(p.accent_edge) }),
+            StrokeKind::Inside,
         );
         if self.min < 0.0 {
             let cx = to_x(0.0);
@@ -740,8 +779,7 @@ impl<'a> Slider<'a> {
                 painter.rect_filled(meter, CornerRadius::same(1), fade(p.accent));
             } else if end > track.left() {
                 let meter = Rect::from_min_max(pos2(track.left(), track.top()), pos2(end, track.bottom()));
-                let glow = Color32::from_white_alpha(if p.dark { 70 } else { 110 });
-                painter.rect_filled(meter, CornerRadius::same(3), fade(glow));
+                painter.rect_filled(meter, CornerRadius::same(3), fade(theme::meter_tint(p)));
             }
         }
         let hot = ui.ctx().animate_bool_with_time_and_easing(
@@ -764,18 +802,23 @@ impl<'a> Slider<'a> {
         if !p.dark || p.high_contrast {
             painter.circle_stroke(center, radius, Stroke::new(1.0, fade(p.border)));
         }
+        let standard_rail = self.min == 0.0 || (self.min == -1.0 && self.meter.is_none());
+        if standard_rail && self.max == 1.0 && self.origin == 0.0 {
+            clear_controls::volume::record(ui, p, &response, rect, &clear_controls::volume::SLIDER, first, holding);
+        }
         focus_ring(ui, rect, &response, p, 8);
 
         let value = *self.value as f64 * self.a11y_scale;
         let label = self.label.to_string();
         response.widget_info(|| WidgetInfo::slider(enabled, value.round(), &label));
-        let (min, max, step) =
-            (self.min as f64 * self.a11y_scale, self.max as f64 * self.a11y_scale, small as f64 * self.a11y_scale);
+        // Use the exposed range so UI Automation receives exact percentage steps.
+        let (min, max) = (f64::from(self.min) * self.a11y_scale, f64::from(self.max) * self.a11y_scale);
         ui.ctx().accesskit_node_builder(response.id, |b| {
             use egui::accesskit::Action;
             b.set_min_numeric_value(min);
             b.set_max_numeric_value(max);
-            b.set_numeric_value_step(step);
+            b.set_numeric_value_step((max - min) / 100.0);
+            b.set_numeric_value_jump((max - min) / 10.0);
             if enabled {
                 b.add_action(Action::SetValue);
                 b.add_action(Action::Increment);
@@ -784,6 +827,11 @@ impl<'a> Slider<'a> {
         });
         SliderResponse { response, holding, reset }
     }
+}
+
+/// The hairline of an accent fill. Most accents have none.
+pub(super) fn accent_stroke(edge: Color32) -> Stroke {
+    if edge.a() == 0 { Stroke::NONE } else { Stroke::new(1.0, edge) }
 }
 
 fn snap(v: f32, step: f32) -> f32 {
@@ -823,12 +871,13 @@ pub fn icon_button(ui: &mut Ui, look: &Look, symbol: Symbol, label: &str, emphas
         Color32::TRANSPARENT
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(look.m.radius_inner), bg);
+    let plate = painter.rect_filled(rect, CornerRadius::same(look.m.radius_inner), bg);
     let color = emphasized.unwrap_or(p.text);
     let color = if enabled { color } else { color.gamma_multiply(0.4) };
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(size * 0.56));
     paint_symbol(painter, icon_rect, symbol, color);
-    focus_ring(ui, rect, &response, p, look.m.radius_inner);
+    let ring = paint_focus_ring(ui, rect, &response, p, look.m.radius_inner);
+    clear_controls::icon(ui, plate, &response, bg, ring);
     let label_owned = label.to_string();
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &label_owned));
     response.on_hover_text(label)
@@ -857,6 +906,8 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
     let button = ui.make_persistent_id(egui::IdSalt::new(salt));
     let popup = button.with("popup");
     let cursor_key = button.with("highlight");
+    // The strong outline belongs to the keyboard. A pointer has the row fill and the check mark.
+    let outline_key = button.with("outline");
     let item_id = |item: &PickerItem<T>| button.with(("option", &item.value));
     let selected = || items.iter().find(|i| i.selected).map(item_id);
     let was_open = egui::ComboBox::is_open(&ctx, button);
@@ -873,6 +924,7 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
     // Only a fresh list starts at the current device. If a highlighted device
     // disappears, leave that ID unmatched until an explicit navigation or click.
     let mut cursor = before.or_else(selected);
+    let mut outline = ctx.data(|d| d.get_temp::<bool>(outline_key)).unwrap_or(false);
     let mut picked = None;
     if ctx.memory(|m| m.has_focus(button)) {
         ui.input_mut(|input| {
@@ -898,6 +950,7 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
                     }
                     _ => return true,
                 }
+                outline = true;
                 false
             });
         });
@@ -907,13 +960,18 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
     }
     let moved = cursor != before;
     let mut active = None;
-    let response = egui::ComboBox::from_id_salt(salt)
+    let plate = clear_controls::mark(ui);
+    let mut rows = clear_controls::MenuRows::default();
+    let combo = egui::ComboBox::from_id_salt(salt)
         .width(width)
         .truncate()
         .icon(|ui, rect, visuals, _open| paint_symbol(ui.painter(), rect, Symbol::ChevronDown, visuals.fg_stroke.color))
         .selected_text(text)
         .show_ui(ui, |ui| {
             ui.ctx().accesskit_node_builder(ui.unique_id(), |n| n.set_role(accesskit::Role::ListBox));
+            // egui takes the border off the padding of an idle row but draws none, so a row would
+            // grow under the pointer, push the others down and bring up the scroll bar.
+            ui.visuals_mut().widgets.inactive.bg_stroke.width = 0.0;
             for item in items {
                 let id = item_id(item);
                 // Not focusable: the trigger keeps focus and points at the active option.
@@ -922,6 +980,12 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
                         ui.add(egui::Button::selectable(item.selected, item.label.as_str()).sense(Sense::CLICK))
                     })
                     .inner;
+                if item.selected {
+                    rows.selected = Some(r.rect);
+                }
+                if r.hovered() || r.is_pointer_button_down_on() {
+                    rows.hovered = Some((r.rect, r.is_pointer_button_down_on()));
+                }
                 ui.ctx().accesskit_node_builder(r.id, |n| {
                     n.set_role(accesskit::Role::ListBoxOption);
                     n.clear_toggled();
@@ -929,15 +993,18 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
                 });
                 if r.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                     cursor = Some(id);
+                    outline = false;
                 }
                 if cursor == Some(id) {
                     active = Some(r.id);
-                    ui.painter().rect_stroke(
-                        r.rect,
-                        CornerRadius::same(look.m.radius_inner),
-                        Stroke::new(2.0, look.p.focus),
-                        StrokeKind::Inside,
-                    );
+                    if outline || look.p.high_contrast {
+                        ui.painter().rect_stroke(
+                            r.rect,
+                            CornerRadius::same(look.m.radius_inner),
+                            Stroke::new(2.0, look.p.focus),
+                            StrokeKind::Inside,
+                        );
+                    }
                     if moved {
                         r.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
                     }
@@ -946,16 +1013,27 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
                     picked = Some(item.value.clone());
                 }
             }
-        })
-        .response;
+        });
+    let response = combo.response;
     if picked.is_some() {
         Popup::close_id(&ctx, popup);
     }
     let open = egui::ComboBox::is_open(&ctx, button);
+    if let Some(index) = plate {
+        // A click can close the list after egui has painted it for this frame.
+        clear_controls::picker(ui, index, &response, combo.inner.is_some(), rows);
+    }
     if open {
-        if let Some(c) = cursor {
-            ctx.data_mut(|d| d.insert_temp(cursor_key, c));
+        if !was_open {
+            // Opened with a key, or by automation, which has no pointer either.
+            outline = !ctx.input(|i| i.pointer.any_released());
         }
+        ctx.data_mut(|d| {
+            d.insert_temp(outline_key, outline);
+            if let Some(c) = cursor {
+                d.insert_temp(cursor_key, c);
+            }
+        });
         ctx.memory_mut(|m| {
             m.set_focus_lock_filter(
                 button,
@@ -980,7 +1058,10 @@ pub fn picker<T: Clone + std::fmt::Debug + std::hash::Hash>(
             ctx.request_repaint();
         }
     } else {
-        ctx.data_mut(|d| d.remove::<egui::Id>(cursor_key));
+        ctx.data_mut(|d| {
+            d.remove::<egui::Id>(cursor_key);
+            d.remove::<bool>(outline_key);
+        });
     }
     ctx.accesskit_node_builder(response.id, |n| {
         n.set_label(name);
@@ -1018,7 +1099,7 @@ pub fn toggle_row(ui: &mut Ui, look: &Look, on: &mut bool, label: &str, descript
     if response.hovered() {
         painter.rect_filled(rect.expand2(vec2(4.0, 0.0)), CornerRadius::same(look.m.radius_inner), p.surface_hover);
     }
-    let text = if enabled { p.text } else { p.text_muted };
+    let text = if enabled { p.text } else { p.text_disabled };
     let left = rect.left() + 2.0;
     if let Some(galley) = desc_galley {
         painter.text(pos2(left, rect.top() + 4.0), Align2::LEFT_TOP, label, FontId::proportional(14.0), text);
@@ -1029,81 +1110,31 @@ pub fn toggle_row(ui: &mut Ui, look: &Look, on: &mut bool, label: &str, descript
     let t = ui.ctx().animate_bool_with_time_and_easing(response.id, *on, ui.style().animation_time, theme::ease);
     let track = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(44.0, 24.0));
     let track_r = CornerRadius::same(12);
-    let on_fill = if enabled { p.accent } else { p.accent.gamma_multiply(0.4) };
-    let off_fill = if p.high_contrast {
-        Color32::BLACK
-    } else if enabled {
-        p.switch_off
-    } else {
-        p.switch_off.gamma_multiply(0.5)
-    };
+    let fade = |c: Color32| if enabled { c } else { c.gamma_multiply(0.45) };
+    let center = pos2(egui::lerp(track.left() + 12.0..=track.right() - 12.0, t), track.center().y);
     if p.high_contrast {
-        painter.rect_filled(track, track_r, lerp_color(off_fill, on_fill, t));
+        painter.rect_filled(track, track_r, lerp_color(Color32::BLACK, fade(p.accent), t));
         if !*on {
             painter.rect_stroke(track, track_r, Stroke::new(1.5, p.border), StrokeKind::Inside);
         }
+        painter.circle_filled(center, 10.0, if *on { p.on_accent } else { Color32::WHITE });
     } else {
-        if t > 0.05 {
-            let glow_alpha = ((if p.dark { 72.0 } else { 44.0 }) * t).round() as u8;
-            let track_shadow = egui::Shadow {
-                offset: [0, 2],
-                blur: 6,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), glow_alpha),
-            };
-            painter.add(track_shadow.as_shape(track, track_r));
+        // Flat fills only: a track, a thumb and its soft shadow, like the volume rail.
+        let off_edge = if p.dark { Color32::TRANSPARENT } else { Color32::from_black_alpha(38) };
+        let edge = accent_stroke(fade(lerp_color(off_edge, p.accent_edge, t)));
+        let fill = fade(lerp_color(p.switch_off, p.accent, t));
+        let first = painter.rect(track, track_r, fill, edge, StrokeKind::Inside);
+        let thumb = if p.dark { Color32::from_rgb(0xf4, 0xf4, 0xf8) } else { Color32::WHITE };
+        let on_thumb = if theme::is_pale(p.accent) { Color32::from_rgb(0x16, 0x16, 0x1d) } else { thumb };
+        let shadow = Color32::from_black_alpha(if p.dark { 70 } else { 28 });
+        painter.circle_filled(center + vec2(0.0, 1.0), 10.5, shadow);
+        painter.circle_filled(center, 10.0, fade(lerp_color(thumb, on_thumb, t)));
+        if !p.dark {
+            painter.circle_stroke(center, 10.0, Stroke::new(1.0, fade(p.border)));
         }
-        if p.dark {
-            painter.rect_filled(track, track_r, Color32::from_black_alpha(((1.0 - t) * 56.0).round() as u8));
-        }
-        painter.rect_filled(track, track_r, lerp_color(off_fill, on_fill, t));
-        let sheen = Rect::from_min_max(
-            pos2(track.left() + 2.0, track.top() + 1.5),
-            pos2(track.right() - 2.0, track.center().y),
-        );
-        let sheen_alpha = egui::lerp(if p.dark { 18.0..=48.0 } else { 32.0..=64.0 }, t).round() as u8;
-        painter.rect_filled(sheen, CornerRadius::same(10), Color32::from_white_alpha(sheen_alpha));
-        let off_rim = if p.dark { Color32::from_white_alpha(64) } else { Color32::from_black_alpha(38) };
-        let on_rim = lerp_color(p.accent, Color32::WHITE, if p.dark { 0.34 } else { 0.24 });
-        painter.rect_stroke(track, track_r, Stroke::new(1.0, lerp_color(off_rim, on_rim, t)), StrokeKind::Inside);
-    }
-
-    let press_t = ui.ctx().animate_bool_with_time_and_easing(
-        response.id.with("press"),
-        enabled && (response.is_pointer_button_down_on() || response.hovered()),
-        ui.style().animation_time,
-        theme::ease,
-    );
-    let in_flight = 4.0 * t * (1.0 - t);
-    let stretch = in_flight.max(if response.is_pointer_button_down_on() { 0.75 * press_t } else { 0.22 * press_t });
-    let thumb_w = (20.0 + 4.5 * stretch).round();
-    let thumb_h = 20.0;
-    let min_x = track.left() + 2.0;
-    let max_x = track.right() - 2.0 - thumb_w;
-    let thumb_x = egui::lerp(min_x..=max_x, t).round();
-    let thumb_rect = Rect::from_min_size(pos2(thumb_x, track.center().y - thumb_h * 0.5), vec2(thumb_w, thumb_h));
-    let thumb_r = CornerRadius::same(10);
-    if p.high_contrast {
-        let knob = if *on { p.on_accent } else { Color32::WHITE };
-        painter.rect_filled(thumb_rect, thumb_r, knob);
-    } else {
-        let shadow = egui::Shadow {
-            offset: [0, 1],
-            blur: 4,
-            spread: 0,
-            color: Color32::from_black_alpha(if p.dark { 96 } else { 44 }),
-        };
-        painter.add(shadow.as_shape(thumb_rect, thumb_r));
-        let body = if p.dark { Color32::from_rgb(0xfb, 0xfb, 0xff) } else { Color32::WHITE };
-        let body = if enabled { body } else { body.gamma_multiply(0.75) };
-        painter.rect_filled(thumb_rect, thumb_r, body);
-        painter.hline(
-            (thumb_rect.left() + 5.0)..=(thumb_rect.right() - 5.0),
-            thumb_rect.top() + 1.5,
-            Stroke::new(1.0, Color32::from_white_alpha(240)),
-        );
-        let rim = if p.dark { Color32::from_white_alpha(220) } else { Color32::from_black_alpha(22) };
-        painter.rect_stroke(thumb_rect, thumb_r, Stroke::new(1.0, rim), StrokeKind::Inside);
+        // The volume thumb's lens, sized for this track. Keys and automation never lift it.
+        let holding = response.is_pointer_button_down_on() && response.contains_pointer();
+        clear_controls::volume::record(ui, p, &response, track, &clear_controls::volume::SWITCH, first, holding);
     }
     focus_ring(ui, rect, &response, p, look.m.radius_inner);
     let (label_owned, selected) = (label.to_string(), *on);
@@ -1113,6 +1144,131 @@ pub fn toggle_row(ui: &mut Ui, look: &Look, on: &mut bool, label: &str, descript
         ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(description));
     }
     response
+}
+
+/// Resolve all inputs first. Otherwise the previous option can still be marked
+/// selected in the AccessKit tree for the frame that commits a click.
+fn segment_responses<'a, T: PartialEq + Copy>(
+    ui: &Ui,
+    rect: Rect,
+    value: &mut T,
+    options: impl ExactSizeIterator<Item = (T, &'a str)> + Clone,
+    id: impl Fn(usize) -> egui::Id,
+) -> (Vec<Response>, usize) {
+    let mut responses = Vec::with_capacity(options.len());
+    let width = rect.width() / options.len().max(1) as f32;
+    for (i, (opt, _)) in options.clone().enumerate() {
+        let min = pos2(rect.left() + width * i as f32, rect.top());
+        let seg = Rect::from_min_size(min, vec2(width, rect.height())).shrink(2.0);
+        let response = ui.interact(seg, id(i), Sense::click());
+        if response.clicked() && response.enabled() {
+            *value = opt;
+        }
+        responses.push(response);
+    }
+    let mut index = 0;
+    for (i, ((opt, label), response)) in options.zip(&responses).enumerate() {
+        let selected = opt == *value;
+        if selected {
+            index = i;
+        }
+        response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), selected, label));
+    }
+    (responses, index)
+}
+
+fn pill_rect(rect: Rect, width: f32, position: f32) -> Rect {
+    let x = (rect.left() + width * position + 2.0).round();
+    Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2((width - 4.0).round().max(8.0), rect.height() - 4.0))
+}
+
+/// Dark glass sinks the group a little instead of lighting it, with or without the optics. That
+/// leaves the light to the pill.
+pub(super) fn group_fill(p: &Palette, fill: Color32, clear: bool) -> Color32 {
+    if p.glass && p.dark {
+        Color32::from_black_alpha(5)
+    } else if clear {
+        fill.gamma_multiply(0.3)
+    } else {
+        fill
+    }
+}
+
+/// The backing of a group of segments. Under refractive controls it is only a breath of tint:
+/// the pill and the labels carry the control, and the segments keep their full targets.
+fn group_backing(painter: &egui::Painter, p: &Palette, rect: Rect, radius: CornerRadius, fill: Color32, clear: bool) {
+    let fill = group_fill(p, fill, clear);
+    let outline = if clear { Stroke::NONE } else { Stroke::new(1.0, p.border) };
+    painter.rect(rect, radius, fill, outline, StrokeKind::Inside);
+}
+
+/// The fills of the selected pill and of a segment under the pointer. Light glass keeps a solid
+/// white pill without the optics; with them it is as translucent as the controls around it.
+pub(super) fn segment_fills(p: &Palette, clear: bool) -> (Color32, Color32) {
+    if !clear || p.dark {
+        return (p.selection, p.surface_hover);
+    }
+    // White on a pale card saturates soon, so a hovered segment needs more distance there.
+    let selected = p.selection.gamma_multiply(0.6);
+    (selected, selected.gamma_multiply(0.35))
+}
+
+/// Ink of a segment's label. The pill's own ink covers every label the pill can still touch while
+/// it slides. Dark glass also brightens the label of a held segment, whose lens catches the light;
+/// light glass has contrast to spare.
+pub(super) fn segment_ink(p: &Palette, index: usize, selected: usize, position: f32, lift: f32) -> Color32 {
+    if index == selected || (position - index as f32).abs() < 0.999 {
+        p.selection_text
+    } else if p.dark {
+        lerp_color(p.text_muted, p.text, lift)
+    } else {
+        p.text_muted
+    }
+}
+
+/// High contrast keeps its yellow pill in a disabled group, where the disabled grey would vanish.
+fn disabled_segment_ink(p: &Palette, selected: bool) -> Color32 {
+    if p.high_contrast && selected {
+        p.selection_text.gamma_multiply(0.75)
+    } else {
+        p.text_disabled.gamma_multiply(0.6)
+    }
+}
+
+/// The plates under a group of segments: one pill that slides to the selected option, and the
+/// plate of any other segment while the pointer is on it. A held segment lifts into a lens, and
+/// the pill takes that lens over as it arrives.
+fn segment_plates(
+    ui: &Ui,
+    look: &Look,
+    group: (egui::Id, Rect),
+    responses: &[Response],
+    selected: usize,
+    position: f32,
+    alpha: f32,
+) {
+    use clear_controls::{Finish, lift, plate};
+    let p = &look.p;
+    let radius = CornerRadius::same(look.m.radius_inner.saturating_sub(2).max(4));
+    let painter = ui.painter();
+    let (selected_fill, hover_fill) = segment_fills(p, clear_controls::collecting(ui));
+    let mut carried = 0.0;
+    for (i, r) in responses.iter().enumerate() {
+        let near = (1.0 - (position - i as f32).abs()).clamp(0.0, 1.0);
+        let lift = lift(ui, r);
+        carried += lift * near;
+        if lift > 0.0 && near < 1.0 {
+            let finish = Finish { fill: hover_fill, edge: p.border };
+            plate(ui, r.id, painter, r.rect, radius, finish, lift, alpha * (1.0 - near));
+        } else if i != selected && r.hovered() {
+            painter.rect_filled(r.rect, radius, hover_fill.gamma_multiply(alpha));
+        }
+    }
+    let (id, rect) = group;
+    let pill = pill_rect(rect, rect.width() / responses.len().max(1) as f32, position);
+    let edge = if p.high_contrast { p.accent } else { p.border };
+    let finish = Finish { fill: selected_fill, edge };
+    plate(ui, id.with("pill"), painter, pill, radius, finish, carried.min(1.0), alpha);
 }
 
 /// A segmented control with a neutral sliding pill; returns `true` when the value changed.
@@ -1129,65 +1285,27 @@ pub fn segmented<T: PartialEq + Copy>(
     let enabled = ui.is_enabled();
     let outer_r = CornerRadius::same(look.m.radius_inner);
     let inner_px = look.m.radius_inner.saturating_sub(2).max(4);
-    let inner_r = CornerRadius::same(inner_px);
-    ui.painter().rect_filled(rect, outer_r, p.surface);
-    ui.painter().rect_stroke(rect, outer_r, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    group_backing(ui.painter(), p, rect, outer_r, p.surface, clear_controls::collecting(ui));
+    let old = *value;
+    let (responses, selected_idx) =
+        segment_responses(ui, rect, value, options.iter().copied(), |i| container.id.with(("segment", i)));
+    // High contrast has black ink on a yellow pill. A sliding pill would leave black on black.
+    let duration = if p.high_contrast { 0.0 } else { ui.style().animation_time };
+    let anim_idx = ui.ctx().animate_value_with_time(container.id.with("seg_pill"), selected_idx as f32, duration);
+    segment_plates(ui, look, (container.id, rect), &responses, selected_idx, anim_idx, 1.0);
 
-    let n = options.len().max(1) as f32;
-    let seg_w = rect.width() / n;
-    let selected_idx = options.iter().position(|(opt, _)| opt == value).unwrap_or(0);
-    let anim_idx =
-        ui.ctx().animate_value_with_time(container.id.with("seg_pill"), selected_idx as f32, ui.style().animation_time);
-    let pill_x = (rect.left() + seg_w * anim_idx + 2.0).round();
-    let pill_w = (seg_w - 4.0).round().max(8.0);
-    let pill = Rect::from_min_size(pos2(pill_x, rect.top() + 2.0), vec2(pill_w, height - 4.0));
-    if !p.high_contrast {
-        let shadow = egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: p.shadow };
-        ui.painter().add(shadow.as_shape(pill, inner_r));
-    }
-    ui.painter().rect_filled(pill, inner_r, p.selection);
-    if p.high_contrast {
-        ui.painter().rect_stroke(pill, inner_r, Stroke::new(1.0, p.accent), StrokeKind::Inside);
-    } else {
-        ui.painter().rect_stroke(pill, inner_r, Stroke::new(1.0, p.border), StrokeKind::Inside);
-        let inset = f32::from(inner_px);
-        if pill.width() > inset * 2.0 + 2.0 {
-            ui.painter().hline(
-                (pill.left() + inset)..=(pill.right() - inset),
-                pill.top() + 0.5,
-                Stroke::new(1.0, p.highlight),
-            );
-        }
-    }
-
-    let mut changed = false;
-    for (i, (opt, label)) in options.iter().enumerate() {
-        let seg =
-            Rect::from_min_size(pos2(rect.left() + seg_w * i as f32, rect.top()), vec2(seg_w, height)).shrink(2.0);
-        let id = container.id.with(("segment", i));
-        let response = ui.interact(seg, id, Sense::click());
-        let selected = *value == *opt;
-        if response.clicked() && enabled && !selected {
-            *value = *opt;
-            changed = true;
-        }
+    for (i, ((_, label), response)) in options.iter().zip(responses).enumerate() {
+        let seg = response.rect;
         let painter = ui.painter();
-        if !selected && response.hovered() {
-            painter.rect_filled(seg, inner_r, p.surface_hover);
-        }
-        let color = if !enabled {
-            p.text_muted.gamma_multiply(0.6)
-        } else if selected {
-            p.selection_text
+        let color = if enabled {
+            segment_ink(p, i, selected_idx, anim_idx, clear_controls::lift(ui, &response))
         } else {
-            p.text_muted
+            disabled_segment_ink(p, i == selected_idx)
         };
         painter.text(seg.center(), Align2::CENTER_CENTER, *label, semibold(13.0), color);
         focus_ring(ui, seg, &response, p, inner_px);
-        let label_owned = label.to_string();
-        response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, &label_owned));
     }
-    changed
+    *value != old
 }
 
 /// What the user asked of the window controls this frame.
@@ -1232,6 +1350,20 @@ pub fn window_controls(ui: &Ui, left_center: Pos2, maximized: bool) -> [Response
     })
 }
 
+/// Paints the two glass reflection arcs on a window control light.
+fn paint_window_arcs(painter: &egui::Painter, center: Pos2, inactive: bool) {
+    let divisor = if inactive { 2 } else { 1 };
+    for (side, alpha, width) in [(-1.0_f32, 88_u8, 1.0_f32), (1.0, 32, 1.4)] {
+        let points = (-5..=5)
+            .map(|j| {
+                let a = j as f32 * 0.14;
+                center + vec2(a.sin(), side * a.cos()) * 4.1
+            })
+            .collect();
+        painter.add(Shape::line(points, Stroke::new(width, Color32::from_white_alpha(alpha / divisor))));
+    }
+}
+
 pub fn paint_window_controls(
     ui: &Ui,
     look: &Look,
@@ -1245,14 +1377,25 @@ pub fn paint_window_controls(
         [Color32::from_rgb(0xe0, 0x44, 0x3e), Color32::from_rgb(0xde, 0xa1, 0x23), Color32::from_rgb(0x1a, 0xab, 0x29)];
     let glyphs =
         [Color32::from_rgb(0x4d, 0x00, 0x00), Color32::from_rgb(0x99, 0x57, 0x00), Color32::from_rgb(0x00, 0x65, 0x00)];
+    let live = p.glass && !p.high_contrast && clear_controls::collecting(ui);
+    let reflective = p.glass && !p.high_contrast && (live || p.material == Material::LiquidGlass);
     let group_hover =
         state.zoom_hovered || state.zoom_pressed || responses.iter().any(|r| r.hovered() || r.has_focus());
     let painter = ui.painter();
     for (i, response) in responses.iter().enumerate() {
         let center = response.rect.center();
-        let radius = LIGHT_DIAMETER / 2.0;
         let hovered = if i == 2 { state.zoom_hovered } else { response.hovered() };
         let pressed = if i == 2 { state.zoom_pressed } else { response.is_pointer_button_down_on() };
+        // A native pointer message may be the first paint in several seconds.
+        // Time from the target change, not from the previous paint.
+        let motion = live && ui.style().animation_time > 0.0;
+        let t = ui.ctx().animate_value_with_time(
+            response.id.with("light-hover"),
+            if motion && hovered && !pressed { 1.0 } else { 0.0 },
+            if motion { 0.12 } else { 0.0 },
+        );
+        let hover = t * t * (3.0 - 2.0 * t);
+        let radius = LIGHT_DIAMETER / 2.0 + 0.25 * hover;
         let glyph_color = if p.high_contrast {
             let (fill, glyph) = if pressed { (p.text, p.surface) } else { (p.surface, p.text) };
             let ring_width = if hovered && !pressed { 2.0 } else { 1.0 };
@@ -1269,6 +1412,9 @@ pub fn paint_window_controls(
             let fill = if pressed { fill.lerp_to_gamma(Color32::BLACK, 0.18) } else { fill };
             let ring_width = 0.75;
             painter.circle(center, radius - ring_width / 2.0, fill, Stroke::new(ring_width, rim));
+            if reflective && !pressed {
+                paint_window_arcs(painter, center + vec2(0.18, -0.15) * hover, !state.focused && !group_hover);
+            }
             glyphs[i]
         };
         if group_hover || p.high_contrast {
@@ -1278,7 +1424,11 @@ pub fn paint_window_controls(
             response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
         }
         if response.has_focus() {
-            painter.circle_stroke(center, radius + 2.0, Stroke::new(1.0, p.focus));
+            let focus_radius = LIGHT_DIAMETER / 2.0 + 2.0;
+            if reflective {
+                painter.circle_stroke(center, focus_radius, Stroke::new(3.0, p.surface_strong));
+            }
+            painter.circle_stroke(center, focus_radius, Stroke::new(1.0, p.focus));
         }
     }
     match responses.iter().position(Response::clicked) {
@@ -1331,12 +1481,12 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let pointer_in_zone = pointer_pos.is_some_and(|pt| rect.expand2(vec2(20.0, 10.0)).contains(pt));
     let focused = ui.input(|i| i.focused) && ui.memory(|mem| (0..options.len()).any(|i| mem.has_focus(segment_id(i))));
-    let reveal_t = ui.ctx().animate_bool_with_time_and_easing(
+    let duration = if p.high_contrast { 0.0 } else { ui.style().animation_time };
+    let reveal_t = theme::ease(ui.ctx().animate_value_with_time(
         bar_resp.id.with("reveal"),
-        pointer_in_zone || focused,
-        ui.style().animation_time,
-        theme::ease,
-    );
+        if pointer_in_zone || focused { 1.0 } else { 0.0 },
+        duration,
+    ));
     let collapsed_width = 116.0_f32.min(rect.width());
     let expanded = (reveal_t > 0.01).then(|| {
         let w = egui::lerp(collapsed_width..=rect.width(), reveal_t);
@@ -1350,30 +1500,14 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
     let outer_px = look.m.radius_inner;
     let outer_r = CornerRadius::same(outer_px);
     let inner_px = look.m.radius_inner.saturating_sub(2).max(4);
-    let inner_r = CornerRadius::same(inner_px);
 
     let painter = ui.painter().clone();
     let clip = ui.clip_rect();
+    let clear = clear_controls::collecting(ui);
     // Keep all segments reachable by keyboard and UIA, and clip pointer input to the painted dock.
     ui.set_clip_rect(clip.intersect(expanded.unwrap_or(Rect::NOTHING)));
-    let mut selected_idx = 0;
-    let mut responses = Vec::with_capacity(options.len());
-    for (i, (opt, _, label)) in options.iter().enumerate() {
-        let seg =
-            Rect::from_min_size(pos2(rect.left() + seg_w * i as f32, rect.top()), vec2(seg_w, height)).shrink(2.0);
-        let response = ui.interact(seg, segment_id(i), Sense::click());
-        let selected = *value == *opt;
-        if selected {
-            selected_idx = i;
-        }
-        if response.clicked() && enabled && !selected {
-            *value = *opt;
-            selected_idx = i;
-        }
-        let label_owned = (*label).to_string();
-        response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, &label_owned));
-        responses.push(response);
-    }
+    let (responses, selected_idx) =
+        segment_responses(ui, rect, value, options.iter().map(|&(opt, _, label)| (opt, label)), segment_id);
 
     if focused != responses.iter().any(Response::has_focus) {
         ui.ctx().request_repaint();
@@ -1384,31 +1518,16 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
         && let Some(&(_, active_sym, active_label)) = options.get(selected_idx).or_else(|| options.first())
     {
         let collapsed_alpha = (1.0 - reveal_t).clamp(0.0, 1.0);
-        let text_color = (if enabled { p.text } else { p.text_muted }).gamma_multiply(collapsed_alpha);
+        let text_color = (if enabled { p.text } else { p.text_disabled }).gamma_multiply(collapsed_alpha);
         let galley = painter.layout_no_wrap(active_label.to_string(), semibold(12.5), text_color);
         let pill_w = (116.0_f32).max(galley.size().x + 42.0).min(rect.width());
         let trigger = Rect::from_center_size(rect.center(), vec2(pill_w, 28.0));
         visible = visible.union(trigger);
         let trigger_r = CornerRadius::same(14);
-        if !p.high_contrast {
-            let shadow =
-                egui::Shadow { offset: [0, 1], blur: 4, spread: 0, color: p.shadow.gamma_multiply(collapsed_alpha) };
-            painter.add(shadow.as_shape(trigger, trigger_r));
-        }
-        painter.rect_filled(trigger, trigger_r, p.surface.gamma_multiply(collapsed_alpha));
-        painter.rect_stroke(
-            trigger,
-            trigger_r,
-            Stroke::new(1.0, p.border.gamma_multiply(collapsed_alpha)),
-            StrokeKind::Inside,
-        );
-        if !p.high_contrast {
-            painter.hline(
-                (trigger.left() + 14.0)..=(trigger.right() - 14.0),
-                trigger.top() + 1.0,
-                Stroke::new(1.0, p.highlight.gamma_multiply(collapsed_alpha)),
-            );
-        }
+
+        let finish = clear_controls::Finish { fill: p.dock, edge: p.border };
+        clear_controls::plate(ui, bar_resp.id, &painter, trigger, trigger_r, finish, 0.0, collapsed_alpha);
+
         let content_w = 14.0 + 6.0 + galley.size().x;
         let left_x = (trigger.center().x - content_w * 0.5).round();
         let sym_rect = Rect::from_center_size(pos2(left_x + 7.0, trigger.center().y), Vec2::splat(14.0));
@@ -1419,62 +1538,16 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
     if let Some(dock_rect) = expanded {
         let alpha = reveal_t.clamp(0.0, 1.0);
 
-        if !p.high_contrast {
-            let shadow = egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: p.shadow.gamma_multiply(alpha) };
-            painter.add(shadow.as_shape(dock_rect, outer_r));
-        }
-        painter.rect_filled(dock_rect, outer_r, p.surface.gamma_multiply(alpha));
-        painter.rect_stroke(dock_rect, outer_r, Stroke::new(1.0, p.border.gamma_multiply(alpha)), StrokeKind::Inside);
-        if !p.high_contrast && dock_rect.width() > f32::from(outer_px) * 2.0 + 4.0 {
-            painter.hline(
-                (dock_rect.left() + f32::from(outer_px))..=(dock_rect.right() - f32::from(outer_px)),
-                dock_rect.top() + 1.0,
-                Stroke::new(1.0, p.highlight.gamma_multiply(alpha)),
-            );
-        }
+        let mut backing = painter.clone();
+        backing.multiply_opacity(alpha);
+        group_backing(&backing, p, dock_rect, outer_r, p.dock, clear);
 
         let dock_painter = ui.painter();
-        let anim_idx = ui.ctx().animate_value_with_time(
-            bar_resp.id.with("dock_pill"),
-            selected_idx as f32,
-            ui.style().animation_time,
-        );
-        let pill_x = (rect.left() + seg_w * anim_idx + 2.0).round();
-        let pill_w = (seg_w - 4.0).round().max(8.0);
-        let pill = Rect::from_min_size(pos2(pill_x, rect.top() + 2.0), vec2(pill_w, height - 4.0));
-        if !p.high_contrast {
-            let shadow = egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: p.shadow.gamma_multiply(alpha) };
-            dock_painter.add(shadow.as_shape(pill, inner_r));
-        }
-        dock_painter.rect_filled(pill, inner_r, p.selection.gamma_multiply(alpha));
-        if p.high_contrast {
-            dock_painter.rect_stroke(
-                pill,
-                inner_r,
-                Stroke::new(1.0, p.accent.gamma_multiply(alpha)),
-                StrokeKind::Inside,
-            );
-        } else {
-            dock_painter.rect_stroke(
-                pill,
-                inner_r,
-                Stroke::new(1.0, p.border.gamma_multiply(alpha)),
-                StrokeKind::Inside,
-            );
-            let inset = f32::from(inner_px);
-            if pill.width() > inset * 2.0 + 2.0 {
-                dock_painter.hline(
-                    (pill.left() + inset)..=(pill.right() - inset),
-                    pill.top() + 0.5,
-                    Stroke::new(1.0, p.highlight.gamma_multiply(alpha)),
-                );
-            }
-        }
+        let anim_idx = ui.ctx().animate_value_with_time(bar_resp.id.with("dock_pill"), selected_idx as f32, duration);
+        segment_plates(ui, look, (bar_resp.id.with("dock"), rect), &responses, selected_idx, anim_idx, alpha);
 
-        for (i, (opt, sym, label)) in options.iter().enumerate() {
-            let seg =
-                Rect::from_min_size(pos2(rect.left() + seg_w * i as f32, rect.top()), vec2(seg_w, height)).shrink(2.0);
-            let selected = *value == *opt;
+        for (i, (_, sym, label)) in options.iter().enumerate() {
+            let seg = responses[i].rect;
             let resp = &responses[i];
             let target_mag = if resp.has_focus() {
                 1.0
@@ -1484,23 +1557,17 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
             } else {
                 0.0
             };
-            let mag =
-                ui.ctx().animate_value_with_time(bar_resp.id.with(("mag", i)), target_mag, ui.style().animation_time);
+            let mag = ui.ctx().animate_value_with_time(bar_resp.id.with(("mag", i)), target_mag, duration);
 
-            if !selected && resp.hovered() {
-                dock_painter.rect_filled(seg, inner_r, p.surface_hover.gamma_multiply(alpha));
-            }
             let base_color = if !enabled {
-                p.text_muted.gamma_multiply(0.6)
-            } else if selected {
-                p.selection_text
-            } else if mag > 0.2 {
-                lerp_color(p.text_muted, p.text, (mag - 0.2) / 0.8)
+                disabled_segment_ink(p, i == selected_idx)
             } else {
-                p.text_muted
+                let ink = segment_ink(p, i, selected_idx, anim_idx, clear_controls::lift(ui, resp));
+                if ink == p.selection_text { ink } else { lerp_color(ink, p.text, (mag - 0.2) / 0.8) }
             };
             let color = base_color.gamma_multiply(alpha);
             let galley = dock_painter.layout_no_wrap((*label).to_string(), semibold(13.0), color);
+            let mag = mag * 0.45;
             let icon_size = 13.0 + 6.0 * mag;
             let gap = 5.0;
             let group_w = 13.0 + gap + galley.size().x;
@@ -1511,19 +1578,19 @@ pub fn top_dock_menu<T: PartialEq + Copy>(
                 (seg.center().y - galley.size().y * 0.5 - 1.5 * mag).round(),
             );
 
-            if mag > 0.05 {
-                let badge = Rect::from_center_size(icon_center, Vec2::splat(icon_size + 7.0));
-                let badge_r = CornerRadius::same(((badge.width() * 0.28).round() as u8).max(4));
-                dock_painter.rect_filled(badge, badge_r, p.selection.gamma_multiply(mag * alpha));
-                dock_painter.rect_stroke(
-                    badge,
-                    badge_r,
-                    Stroke::new(1.0, p.highlight.gamma_multiply(mag * alpha)),
-                    StrokeKind::Inside,
-                );
-            }
-            paint_symbol(dock_painter, Rect::from_center_size(icon_center, Vec2::splat(icon_size)), *sym, color);
-            dock_painter.galley(text_pos, galley, color);
+            // A single physical pixel of travel stays legible even with a completely flat source.
+            let travel = if resp.is_pointer_button_down_on() {
+                vec2(0.0, ui.ctx().pixels_per_point().recip())
+            } else {
+                Vec2::ZERO
+            };
+            paint_symbol(
+                dock_painter,
+                Rect::from_center_size(icon_center + travel, Vec2::splat(icon_size)),
+                *sym,
+                color,
+            );
+            dock_painter.galley(text_pos + travel, galley, color);
             focus_ring(ui, seg.shrink(2.0), resp, p, inner_px);
         }
     }
@@ -1541,7 +1608,7 @@ pub fn fallback_tile(ui: &Ui, rect: Rect, name: &str, look: &Look, symbol: Optio
     if let Some(sym) = symbol {
         painter.rect_filled(rect, r, look.p.accent_soft);
         painter.rect_stroke(rect, r, Stroke::new(1.0, look.p.border), StrokeKind::Inside);
-        paint_symbol(painter, rect.shrink(rect.width() * 0.22), sym, look.p.accent);
+        paint_symbol(painter, rect.shrink(rect.width() * 0.22), sym, look.p.accent_ink);
         return;
     }
     let hue = name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) % 360;
@@ -1562,7 +1629,7 @@ pub fn fallback_tile(ui: &Ui, rect: Rect, name: &str, look: &Look, symbol: Optio
 pub fn card(look: &Look) -> egui::Frame {
     let pad = if look.m.row_height > 46.0 { 12 } else { 8 };
     egui::Frame::NONE
-        .fill(look.p.surface)
+        .fill(look.p.card)
         .stroke(Stroke::new(1.0, look.p.border))
         .corner_radius(CornerRadius::same(look.m.radius))
         .inner_margin(egui::Margin::same(pad))
@@ -1599,7 +1666,7 @@ pub fn percent_label(ui: &mut Ui, look: &Look, text: &str, dim: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{Density, MIN_WIDTH};
+    use crate::settings::{Accent, Density, MIN_WIDTH, Style};
     use crate::ui::test_support::{Harness, past_right_edge, unnamed};
 
     fn collect_shapes(shape: &egui::epaint::Shape, fills: &mut Vec<(Rect, Color32)>, texts: &mut Vec<String>) {
@@ -1613,6 +1680,220 @@ mod tests {
             egui::epaint::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
             _ => {}
         }
+    }
+
+    #[test]
+    fn scrim_paints_nothing_for_classic_and_high_contrast() {
+        let harness = Harness::new(Density::Comfortable);
+        let cases = [
+            ("classic dark", theme::palette(true, false, Accent::Violet, false)),
+            ("classic light", theme::palette(false, false, Accent::Violet, false)),
+            ("melted dark glass", theme::styled_palette(Style::LiquidGlass, true, true, Accent::Violet, false)),
+            ("melted light glass", theme::styled_palette(Style::LiquidGlass, false, true, Accent::Violet, false)),
+            ("high contrast", theme::palette(true, false, Accent::Violet, true)),
+        ];
+        for (name, p) in cases {
+            assert_eq!(p.scrim, Color32::TRANSPARENT, "{name}");
+            let look = Look { p, ..harness.look };
+            let output = harness.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let scrim = Scrim::begin(ui, &look.p);
+                    scrim.end(ui, &look, Rect::from_min_size(Pos2::ZERO, vec2(40.0, 20.0)));
+                },
+            );
+            assert!(output.shapes.is_empty(), "{name}: Scrim painted {} shapes", output.shapes.len());
+            output.drop_without_applying_deltas();
+        }
+
+        let p = theme::styled_palette(Style::LiquidGlass, true, false, Accent::Violet, false);
+        let look = Look { p, ..harness.look };
+        assert_ne!(look.p.scrim, Color32::TRANSPARENT);
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 30.0));
+        let output = harness.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let scrim = Scrim::begin(ui, &look.p);
+                scrim.end(ui, &look, rect);
+            },
+        );
+        assert_eq!(output.shapes.len(), 1, "Melted must reserve exactly one backing shape");
+        match &output.shapes[0].shape {
+            egui::epaint::Shape::Rect(r) => {
+                assert_eq!(r.rect, rect.expand2(vec2(8.0, 4.0)));
+                assert_eq!(r.corner_radius, CornerRadius::same(look.m.radius_inner));
+                assert_eq!(r.fill, look.p.scrim);
+                assert_eq!(r.stroke, Stroke::NONE);
+            }
+            other => panic!("expected a rounded rect, got {other:?}"),
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn scrim_keeps_its_rounded_top_inside_a_scroll_area() {
+        let harness = Harness::new(Density::Compact);
+        let look =
+            Look { p: theme::styled_palette(Style::LiquidGlass, true, true, Accent::Violet, false), ..harness.look };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 200.0))),
+            ..Default::default()
+        };
+        let output = harness.ctx.run_ui(input, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::same(look.m.pad as i8)).show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let scrim = Scrim::begin(ui, &look.p);
+                    let label = ui.label("Outputs");
+                    scrim.end(ui, &look, label.rect);
+                });
+            });
+        });
+        let backing = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Rect(r) if r.fill == look.p.scrim => Some((r.rect, s.clip_rect)),
+            _ => None,
+        });
+        output.drop_without_applying_deltas();
+        let (rect, clip) = backing.expect("one backing");
+        assert!(clip.contains_rect(rect), "{rect:?} is cut by {clip:?}");
+        assert!(rect.min.x >= 0.0, "the backing must stay inside the window: {rect:?}");
+    }
+
+    #[test]
+    fn selected_segments_stay_translucent_and_stronger_than_a_hovered_one() {
+        for style in [Style::Classic, Style::LiquidGlass] {
+            for dark in [false, true] {
+                let p = theme::styled_palette(style, dark, true, Accent::Violet, false);
+                assert_eq!(segment_fills(&p, false), (p.selection, p.surface_hover), "stock is unchanged");
+                let (selected, hovered) = segment_fills(&p, true);
+                assert!(selected.a() <= 160, "dark={dark}: the pill hides the material, {selected:?}");
+                // Grey of Acrylic over windows from black to white, as measured on Windows 11.
+                for gray in if dark { 0..=146 } else { 137..=255 } {
+                    let row = Color32::from_gray(gray).blend(p.base);
+                    // The groups of the settings page lie on a card, the dock on the bare window.
+                    let places = [(row.blend(p.card), p.surface), (row, p.dock)];
+                    // The same options without the optics, inside an outline.
+                    for (ground, tint) in places {
+                        let group = ground.blend(group_fill(&p, tint, false));
+                        for (ink, fill) in [(p.selection_text, p.selection), (p.text_muted, p.surface_hover)] {
+                            let ratio = contrast_ratio(ink, group.blend(fill));
+                            assert!(ratio >= 4.5, "{style:?} dark={dark}, Acrylic {gray}, no optics: {ratio:.2}");
+                        }
+                    }
+                    for (ground, tint) in places {
+                        let group = ground.blend(group_fill(&p, tint, true));
+                        let label = format!("{style:?} dark={dark}, Acrylic {gray}");
+                        assert!(group.r().abs_diff(ground.r()) <= 24, "{label}: the bar shows, {ground:?} {group:?}");
+                        for (name, ink, fill) in [
+                            ("selected", p.selection_text, selected),
+                            ("hovered", p.text_muted, hovered),
+                            ("resting", p.text_muted, Color32::TRANSPARENT),
+                        ] {
+                            let ratio = contrast_ratio(ink, group.blend(fill));
+                            assert!(ratio >= 4.5, "{label}: {name} label {ratio:.2} on {:?}", group.blend(fill));
+                        }
+                        let step = |fill: Color32| group.blend(fill).r().abs_diff(group.r());
+                        assert!(step(hovered) < step(selected) || !dark && gray > 200, "{label}: hover looks selected");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pill needs a moment to reach the option that was clicked. Until it has gone, the label
+    /// it leaves behind still lies on it.
+    #[test]
+    fn labels_stay_readable_while_the_pill_slides_past_them() {
+        let options = [(0usize, Symbol::Gear, "Alpha"), (1, Symbol::Gear, "Beta"), (2, Symbol::Gear, "Gamma")];
+        let segments = options.map(|(value, _, label)| (value, label));
+        for (style, dark, is_dock) in [Style::Classic, Style::LiquidGlass]
+            .into_iter()
+            .flat_map(|s| [(s, true, false), (s, true, true), (s, false, false), (s, false, true)])
+        {
+            let mut harness = Harness::new(Density::Comfortable);
+            harness.look.p = theme::styled_palette(style, dark, true, Accent::Violet, false);
+            let look = harness.look;
+            let p = look.p;
+            theme::apply(&harness.ctx, &p, &look.m, true);
+            let ground = Color32::from_gray(if dark { 146 } else { 137 }).blend(p.base);
+            let ground = if is_dock { ground.blend(p.dock) } else { ground.blend(p.card) };
+            let mut value = 0;
+            let at = pos2(280.0, 16.0);
+            let (mut worst, mut covered) = (f32::MAX, 0);
+            for step in 0..60 {
+                let event = |pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330.0, 200.0))),
+                    time: Some(step as f64 / 60.0),
+                    events: match step {
+                        1 => vec![egui::Event::PointerMoved(at)],
+                        30 => vec![event(true)],
+                        31 => vec![event(false)],
+                        _ => vec![],
+                    },
+                    ..Default::default()
+                };
+                let mut output = harness.ctx.run_ui(input, |ui| {
+                    if is_dock {
+                        top_dock_menu(ui, &look, &mut value, &options, 330.0);
+                    } else {
+                        segmented(ui, &look, &mut value, &segments, 330.0);
+                    }
+                });
+                output.textures_delta.clear();
+                assert_eq!(value, if step < 31 { 0 } else { 2 });
+                let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+                let pill = shapes.iter().find_map(|s| match s {
+                    egui::epaint::Shape::Rect(r) if r.fill == p.selection => Some(r.rect),
+                    _ => None,
+                });
+                for shape in shapes {
+                    let egui::epaint::Shape::Text(text) = shape else { continue };
+                    if step >= 30 && pill.is_some_and(|r| r.intersects(text.visual_bounding_rect())) {
+                        let ink = text.galley.job.sections[0].format.color;
+                        covered += 1;
+                        worst = worst.min(contrast_ratio(ink, ground.blend(p.selection)));
+                    }
+                }
+            }
+            let label = format!("{style:?} dark={dark} dock={is_dock}");
+            assert!(covered > 30, "{label}: the pill met {covered} labels");
+            assert!(worst >= 4.5, "{label}: a label on the moving pill has {worst:.2}");
+        }
+    }
+
+    /// High contrast keeps the yellow pill of a disabled group. The colors are read before egui fades it.
+    #[test]
+    fn the_selected_label_of_a_disabled_group_stays_readable_in_high_contrast() {
+        let mut harness = Harness::new(Density::Comfortable);
+        harness.look.p = theme::styled_palette(Style::Classic, true, false, Accent::Violet, true);
+        let look = harness.look;
+        theme::apply(&harness.ctx, &look.p, &look.m, true);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(330.0, 200.0))),
+            ..Default::default()
+        };
+        let mut output = harness.ctx.run_ui(input, |ui| {
+            ui.disable();
+            segmented(ui, &look, &mut 0usize, &[(0, "Alpha"), (1, "Beta")], 330.0);
+        });
+        output.textures_delta.clear();
+        let ink = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "Alpha" => Some(t.galley.job.sections[0].format.color),
+            _ => None,
+        });
+        let ratio = contrast_ratio(look.p.selection.blend(ink.expect("the selected label")), look.p.selection);
+        assert!(ratio >= 4.5, "{ratio:.2}");
     }
 
     #[test]
@@ -1746,5 +2027,553 @@ mod tests {
             );
         }
         assert_eq!(active, Tab::Profiles);
+    }
+
+    const CONTROLS_CENTER: Pos2 = pos2(40.0, 40.0);
+
+    struct ControlsPass {
+        shapes: Vec<egui::epaint::Shape>,
+        action: WindowAction,
+        repaint_delay: std::time::Duration,
+        rects: [Rect; 3],
+        focused: [bool; 3],
+        pressed: [bool; 3],
+        hovered: [bool; 3],
+    }
+
+    fn controls_pass(
+        ctx: &egui::Context,
+        look: &Look,
+        state: WindowControlsState,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> ControlsPass {
+        let mut rects = [Rect::NOTHING; 3];
+        let mut focused = [false; 3];
+        let mut pressed = [false; 3];
+        let mut hovered = [false; 3];
+        let mut action = WindowAction::None;
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240.0, 120.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let responses = window_controls(ui, CONTROLS_CENTER, state.maximized);
+                for (i, response) in responses.iter().enumerate() {
+                    rects[i] = response.rect;
+                    focused[i] = response.has_focus();
+                    pressed[i] = response.is_pointer_button_down_on();
+                    hovered[i] = response.hovered();
+                }
+                action = paint_window_controls(ui, look, &responses, state);
+            },
+        );
+        let shapes: Vec<_> = output.shapes.iter().map(|clipped| clipped.shape.clone()).collect();
+        let repaint_delay = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(std::time::Duration::MAX, |viewport| viewport.repaint_delay);
+        output.drop_without_applying_deltas();
+        ControlsPass { shapes, action, repaint_delay, rects, focused, pressed, hovered }
+    }
+
+    fn controls_look(harness: &Harness, style: Style, dark: bool, glass: bool, high_contrast: bool) -> Look {
+        Look { p: theme::styled_palette(style, dark, glass, Accent::Violet, high_contrast), ..harness.look }
+    }
+
+    fn pointer_moved(pos: Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos)]
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    fn tab_key() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: Some(egui::Key::Tab),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    fn arc_stroke(shape: &egui::epaint::Shape) -> Option<(f32, Color32)> {
+        let egui::epaint::Shape::Path(path) = shape else { return None };
+        if path.closed || path.points.len() != 11 {
+            return None;
+        }
+        let egui::epaint::color::ColorMode::Solid(color) = path.stroke.color else {
+            return None;
+        };
+        Some((path.stroke.width, color))
+    }
+
+    fn arc_indices(shapes: &[egui::epaint::Shape], center: Pos2) -> Vec<usize> {
+        shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, shape)| {
+                let egui::epaint::Shape::Path(path) = shape else { return None };
+                arc_stroke(shape)?;
+                path.points.iter().all(|point| (*point - center).length() <= LIGHT_DIAMETER / 2.0).then_some(index)
+            })
+            .collect()
+    }
+
+    fn is_focus_backing(shape: &egui::epaint::Shape) -> bool {
+        matches!(shape, egui::epaint::Shape::Circle(circle) if (circle.stroke.width - 3.0).abs() < f32::EPSILON)
+    }
+
+    fn relative_luminance(color: Color32) -> f32 {
+        let channel = |value: u8| {
+            let s = f32::from(value) / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (relative_luminance(a), relative_luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn melted_window_controls_paint_reflective_arcs_inside_each_light() {
+        let harness = Harness::new(Density::Comfortable);
+        for dark in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let look = controls_look(&harness, Style::LiquidGlass, dark, true, false);
+            let state =
+                WindowControlsState { focused: true, maximized: false, zoom_hovered: true, zoom_pressed: false };
+            let pass = controls_pass(&ctx, &look, state, Vec::new(), 0.02);
+            let rects = window_control_rects(CONTROLS_CENTER);
+            assert_eq!(pass.rects, rects, "dark={dark}");
+            let circles: Vec<usize> = rects
+                .iter()
+                .map(|rect| {
+                    pass.shapes
+                        .iter()
+                        .position(|shape| {
+                            matches!(
+                                shape,
+                                egui::epaint::Shape::Circle(circle)
+                                    if circle.center == rect.center()
+                                        && (circle.stroke.width - 0.75).abs() < 1e-6
+                                        && circle.fill != Color32::TRANSPARENT
+                            )
+                        })
+                        .unwrap_or(usize::MAX)
+                })
+                .collect();
+            let glyph_counts = [2, 1, 2];
+            for (i, rect) in rects.iter().enumerate() {
+                let center = rect.center();
+                let circle = circles[i];
+                assert!(circle < pass.shapes.len(), "dark={dark} i={i}: missing light circle");
+                let next_circle = circles.get(i + 1).copied().unwrap_or(usize::MAX);
+                let end = next_circle.min(pass.shapes.len());
+                let arcs = arc_indices(&pass.shapes, center);
+                assert_eq!(arcs.len(), 2, "dark={dark} i={i}: expected two arcs, got {}", arcs.len());
+                assert!(circle < arcs[0] && arcs[0] < arcs[1], "dark={dark} i={i}: arcs must follow the circle");
+                let mut widths = Vec::new();
+                for (arc_index, (side, alpha, width)) in arcs.iter().zip([(-1.0_f32, 88u8, 1.0_f32), (1.0, 32, 1.4)]) {
+                    let egui::epaint::Shape::Path(path) = &pass.shapes[*arc_index] else {
+                        panic!("dark={dark} i={i}: arc must be a path");
+                    };
+                    assert_eq!(path.points.len(), 11, "dark={dark} i={i}");
+                    assert_eq!(path.stroke.width, width, "dark={dark} i={i}");
+                    assert_eq!(
+                        path.stroke.color,
+                        egui::epaint::color::ColorMode::Solid(Color32::from_white_alpha(alpha)),
+                        "dark={dark} i={i}"
+                    );
+                    assert_eq!(path.fill, Color32::TRANSPARENT, "dark={dark} i={i}");
+                    assert!(!path.closed, "dark={dark} i={i}");
+                    for (j, point) in (-5..=5).zip(path.points.iter()) {
+                        let a = j as f32 * 0.14;
+                        let want = center + vec2(a.sin(), side * a.cos()) * 4.1;
+                        assert!((*point - want).length() < 1e-4, "dark={dark} i={i} j={j}: {point:?} != {want:?}");
+                        assert!(
+                            (*point - center).length() + path.stroke.width * 0.5 <= 6.0 + 1e-4,
+                            "dark={dark} i={i} j={j}: ink outside the 12 pt circle"
+                        );
+                    }
+                    widths.push((width, alpha));
+                }
+                assert_eq!(widths, [(1.0, 88), (1.4, 32)], "dark={dark} i={i}");
+                let last_arc = *arcs.iter().max().unwrap_or(&circle);
+                let glyph = (last_arc + 1..end).find(|index| match (&pass.shapes[*index], i) {
+                    (egui::epaint::Shape::LineSegment { .. }, 0 | 1) => true,
+                    (egui::epaint::Shape::Path(path), 2) => path.closed,
+                    _ => false,
+                });
+                let glyph = glyph.unwrap_or_else(|| panic!("dark={dark} i={i}: glyph must follow arcs"));
+                let after_arcs = &pass.shapes[last_arc + 1..end];
+                assert_eq!(
+                    after_arcs.len(),
+                    glyph_counts[i],
+                    "dark={dark} i={i}: expected only the glyph after the two arcs"
+                );
+                assert!(arcs[1] < glyph, "dark={dark} i={i}: glyph must follow arcs");
+            }
+        }
+    }
+
+    #[test]
+    fn pressing_a_window_control_removes_only_its_arcs() {
+        let harness = Harness::new(Density::Comfortable);
+        let look = controls_look(&harness, Style::LiquidGlass, true, true, false);
+        let rects = window_control_rects(CONTROLS_CENTER);
+        for target in 0..3 {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let pass = if target == 2 {
+                let state =
+                    WindowControlsState { focused: true, maximized: false, zoom_hovered: false, zoom_pressed: true };
+                controls_pass(&ctx, &look, state, Vec::new(), 0.02)
+            } else {
+                let state =
+                    WindowControlsState { focused: true, maximized: false, zoom_hovered: false, zoom_pressed: false };
+                let pos = rects[target].center();
+                let _ = controls_pass(&ctx, &look, state, pointer_moved(pos), 0.01);
+                controls_pass(&ctx, &look, state, pointer_button(pos, true), 0.02)
+            };
+            if target < 2 {
+                assert!(pass.pressed[target], "target={target} was not pressed by the pointer: {:?}", pass.pressed);
+            }
+            for (i, rect) in rects.iter().enumerate() {
+                let count = arc_indices(&pass.shapes, rect.center()).len();
+                if i == target {
+                    assert_eq!(count, 0, "target={target}: pressed light still has arcs");
+                } else {
+                    assert_eq!(count, 2, "target={target}: unpressed light {i} lost its arcs");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_window_controls_halve_arc_alpha_and_group_hover_restores_it() {
+        let harness = Harness::new(Density::Comfortable);
+        let rects = window_control_rects(CONTROLS_CENTER);
+        for dark in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let look = controls_look(&harness, Style::LiquidGlass, dark, true, false);
+            let state =
+                WindowControlsState { focused: false, maximized: false, zoom_hovered: false, zoom_pressed: false };
+            let inactive = controls_pass(&ctx, &look, state, Vec::new(), 0.02);
+            assert!(inactive.focused.iter().all(|focused| !*focused), "dark={dark}: unexpected focus");
+            assert!(inactive.hovered.iter().all(|hovered| !*hovered), "dark={dark}: unexpected hover");
+            assert!(inactive.pressed.iter().all(|pressed| !*pressed), "dark={dark}: unexpected press");
+            for rect in rects {
+                let arcs = arc_indices(&inactive.shapes, rect.center());
+                assert_eq!(arcs.len(), 2, "dark={dark}: inactive arcs missing");
+                let strokes: Vec<_> = arcs.iter().filter_map(|index| arc_stroke(&inactive.shapes[*index])).collect();
+                assert_eq!(strokes, [(1.0, Color32::from_white_alpha(44)), (1.4, Color32::from_white_alpha(16))]);
+            }
+            let _ = controls_pass(&ctx, &look, state, pointer_moved(rects[0].center()), 0.03);
+            let hovered = controls_pass(&ctx, &look, state, Vec::new(), 0.04);
+            assert!(hovered.hovered.iter().any(|hovered| *hovered), "dark={dark}: pointer hover did not reach a light");
+            for rect in rects {
+                let arcs = arc_indices(&hovered.shapes, rect.center());
+                assert_eq!(arcs.len(), 2, "dark={dark}: hovered arcs missing");
+                let strokes: Vec<_> = arcs.iter().filter_map(|index| arc_stroke(&hovered.shapes[*index])).collect();
+                assert_eq!(strokes, [(1.0, Color32::from_white_alpha(88)), (1.4, Color32::from_white_alpha(32))]);
+            }
+        }
+    }
+
+    #[test]
+    fn non_melted_controls_keep_baseline_and_melted_adds_only_arcs_and_focus_backing() {
+        let harness = Harness::new(Density::Comfortable);
+        let states = [
+            ("unfocused", WindowControlsState::default(), false),
+            ("focused", WindowControlsState { focused: true, ..Default::default() }, false),
+            ("maximized", WindowControlsState { focused: true, maximized: true, ..Default::default() }, false),
+            ("hovered", WindowControlsState { zoom_hovered: true, ..Default::default() }, false),
+            ("pressed", WindowControlsState { focused: true, zoom_pressed: true, ..Default::default() }, false),
+            ("keyboard focus", WindowControlsState { focused: true, ..Default::default() }, true),
+        ];
+        for dark in [true, false] {
+            for (name, state, keyboard_focus) in states {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let classic = controls_look(&harness, Style::Classic, dark, true, false);
+                if keyboard_focus {
+                    let _ = controls_pass(&ctx, &classic, state, tab_key(), 0.01);
+                }
+                let baseline = controls_pass(&ctx, &classic, state, Vec::new(), 0.02);
+                if keyboard_focus {
+                    assert!(
+                        baseline.focused.iter().any(|focused| *focused),
+                        "dark={dark} {name}: keyboard focus was not delivered"
+                    );
+                }
+                assert!(
+                    !baseline.shapes.iter().any(|shape| arc_stroke(shape).is_some()),
+                    "dark={dark} {name}: Classic glass must not paint arcs"
+                );
+                assert!(
+                    !baseline.shapes.iter().any(is_focus_backing),
+                    "dark={dark} {name}: Classic glass must not paint focus backing"
+                );
+                for (material, look) in [
+                    ("LiquidSolid", controls_look(&harness, Style::LiquidGlass, dark, false, false)),
+                    ("Classic opaque", controls_look(&harness, Style::Classic, dark, false, false)),
+                ] {
+                    let pass = controls_pass(&ctx, &look, state, Vec::new(), 0.03);
+                    assert!(
+                        !pass.shapes.iter().any(|shape| arc_stroke(shape).is_some()),
+                        "dark={dark} {name} {material}: arcs must be LiquidGlass only"
+                    );
+                    assert!(
+                        !pass.shapes.iter().any(is_focus_backing),
+                        "dark={dark} {name} {material}: focus backing must be LiquidGlass only"
+                    );
+                    assert_eq!(pass.shapes, baseline.shapes, "dark={dark} {name} {material}: baseline changed");
+                }
+                let melted = controls_look(&harness, Style::LiquidGlass, dark, true, false);
+                let melted_pass = controls_pass(&ctx, &melted, state, Vec::new(), 0.04);
+                let rects = window_control_rects(CONTROLS_CENTER);
+                let expected_arcs = if name == "pressed" { [2, 2, 0] } else { [2, 2, 2] };
+                for (rect, expected_arcs) in rects.iter().zip(expected_arcs) {
+                    assert_eq!(
+                        arc_indices(&melted_pass.shapes, rect.center()).len(),
+                        expected_arcs,
+                        "dark={dark} {name}: Melted arc count changed"
+                    );
+                }
+                let stripped: Vec<_> = melted_pass
+                    .shapes
+                    .iter()
+                    .filter(|shape| arc_stroke(shape).is_none() && !is_focus_backing(shape))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    stripped, baseline.shapes,
+                    "dark={dark} {name}: Melted minus arcs and focus backing must equal Classic glass"
+                );
+                let backings = melted_pass.shapes.iter().filter(|shape| is_focus_backing(shape)).count();
+                if keyboard_focus {
+                    assert_eq!(backings, 1, "dark={dark} {name}: focused Melted light needs one backing");
+                } else {
+                    assert_eq!(backings, 0, "dark={dark} {name}: unfocused Melted lights must not paint backing");
+                }
+            }
+        }
+        for (name, state, keyboard_focus) in states {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let classic = controls_look(&harness, Style::Classic, true, true, true);
+            if keyboard_focus {
+                let _ = controls_pass(&ctx, &classic, state, tab_key(), 0.01);
+            }
+            let baseline = controls_pass(&ctx, &classic, state, Vec::new(), 0.02);
+            for look in [
+                controls_look(&harness, Style::LiquidGlass, true, true, true),
+                controls_look(&harness, Style::LiquidGlass, true, false, true),
+                controls_look(&harness, Style::Classic, true, false, true),
+            ] {
+                let pass = controls_pass(&ctx, &look, state, Vec::new(), 0.03);
+                assert!(
+                    !pass.shapes.iter().any(|shape| arc_stroke(shape).is_some()),
+                    "high contrast {name}: arcs must not be painted"
+                );
+                assert!(
+                    !pass.shapes.iter().any(is_focus_backing),
+                    "high contrast {name}: focus backing must not be painted"
+                );
+                assert_eq!(pass.shapes, baseline.shapes, "high contrast {name}: shape list changed");
+            }
+        }
+    }
+
+    #[test]
+    fn window_control_responses_keep_rects_actions_and_names_across_materials() {
+        let harness = Harness::new(Density::Comfortable);
+        let looks = [
+            ("classic", controls_look(&harness, Style::Classic, true, true, false)),
+            ("melted", controls_look(&harness, Style::LiquidGlass, true, true, false)),
+        ];
+        let rects = window_control_rects(CONTROLS_CENTER);
+        let actions = [WindowAction::Close, WindowAction::Minimize, WindowAction::Zoom];
+        for &(look_name, look) in &looks {
+            for maximized in [false, true] {
+                for (target, expected_action) in actions.iter().enumerate() {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    let state = WindowControlsState { focused: true, maximized, ..Default::default() };
+                    let pos = rects[target].center();
+                    let moved = controls_pass(&ctx, &look, state, pointer_moved(pos), 0.01);
+                    assert_eq!(moved.rects, rects, "{look_name} maximized={maximized} target={target}");
+                    let down = controls_pass(&ctx, &look, state, pointer_button(pos, true), 0.02);
+                    assert_eq!(down.rects, rects, "{look_name} maximized={maximized} target={target}");
+                    assert_eq!(down.action, WindowAction::None, "{look_name} target={target}: action on press");
+                    let up = controls_pass(&ctx, &look, state, pointer_button(pos, false), 0.03);
+                    assert_eq!(up.rects, rects, "{look_name} maximized={maximized} target={target}");
+                    assert_eq!(
+                        up.action, *expected_action,
+                        "{look_name} maximized={maximized} target={target}: wrong click action"
+                    );
+                }
+            }
+        }
+        for &(look_name, look) in &looks {
+            for maximized in [false, true] {
+                let expected = ["Close", "Minimize", if maximized { "Restore" } else { "Maximize" }];
+                let frame = harness.run(240.0, 120.0, |ui| {
+                    let responses = window_controls(ui, CONTROLS_CENTER, maximized);
+                    let state = WindowControlsState { focused: true, maximized, ..Default::default() };
+                    let _ = paint_window_controls(ui, &look, &responses, state);
+                });
+                let names: Vec<_> = frame
+                    .widgets
+                    .iter()
+                    .filter(|widget| widget.role == egui::accesskit::Role::Button)
+                    .map(|widget| widget.name.as_str())
+                    .collect();
+                assert_eq!(names, expected, "{look_name} maximized={maximized}");
+            }
+        }
+    }
+
+    #[test]
+    fn window_control_focus_backing_is_keyboard_only_liquid_glass_and_visible() {
+        let harness = Harness::new(Density::Comfortable);
+        let rects = window_control_rects(CONTROLS_CENTER);
+        let state = WindowControlsState { focused: true, ..Default::default() };
+        for (theme_name, dark) in [("dark", true), ("light", false)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let melted = controls_look(&harness, Style::LiquidGlass, dark, true, false);
+            let _ = controls_pass(&ctx, &melted, state, pointer_moved(rects[0].center()), 0.01);
+            let hover = controls_pass(&ctx, &melted, state, Vec::new(), 0.015);
+            assert!(hover.hovered.iter().any(|hovered| *hovered), "{theme_name}: pointer hover did not reach a light");
+            assert_eq!(
+                hover.shapes.iter().filter(|shape| is_focus_backing(shape)).count(),
+                0,
+                "{theme_name}: hover must not paint the focus backing"
+            );
+            let _ = controls_pass(&ctx, &melted, state, pointer_moved(pos2(220.0, 100.0)), 0.02);
+            let mut time = 0.03;
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let _ = controls_pass(&ctx, &melted, state, tab_key(), time);
+                time += 0.01;
+                let pass = controls_pass(&ctx, &melted, state, Vec::new(), time);
+                time += 0.01;
+                let focused: Vec<usize> =
+                    pass.focused.iter().enumerate().filter_map(|(i, focused)| focused.then_some(i)).collect();
+                assert_eq!(focused.len(), 1, "{theme_name}: expected one keyboard-focused light: {focused:?}");
+                let index = focused[0];
+                seen.push(index);
+                let center = rects[index].center();
+                let backings: Vec<usize> = pass
+                    .shapes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, shape)| is_focus_backing(shape).then_some(i))
+                    .collect();
+                assert_eq!(backings.len(), 1, "{theme_name} index={index}: expected one focus backing");
+                let backing_index = backings[0];
+                let egui::epaint::Shape::Circle(backing) = &pass.shapes[backing_index] else {
+                    panic!("{theme_name} index={index}: backing must be a circle");
+                };
+                assert_eq!(backing.center, center, "{theme_name} index={index}");
+                assert_eq!(backing.radius, 8.0, "{theme_name} index={index}");
+                assert_eq!(backing.fill, Color32::TRANSPARENT, "{theme_name} index={index}");
+                assert_eq!(backing.stroke.width, 3.0, "{theme_name} index={index}");
+                assert_eq!(
+                    backing.stroke.color, melted.p.surface_strong,
+                    "{theme_name} index={index}: keyboard backing must contrast with the focus ring"
+                );
+                assert!(backing.stroke.color.is_opaque(), "{theme_name} index={index}");
+                let focus = pass.shapes.iter().enumerate().find_map(|(i, shape)| match shape {
+                    egui::epaint::Shape::Circle(circle)
+                        if circle.center == center
+                            && (circle.stroke.width - 1.0).abs() < f32::EPSILON
+                            && circle.stroke.color == melted.p.focus =>
+                    {
+                        Some((i, *circle))
+                    }
+                    _ => None,
+                });
+                let (focus_index, focus) =
+                    focus.unwrap_or_else(|| panic!("{theme_name} index={index}: focus circle missing"));
+                assert_eq!(focus.radius, 8.0, "{theme_name} index={index}");
+                assert!(
+                    backing_index < focus_index,
+                    "{theme_name} index={index}: backing must paint before the existing focus circle"
+                );
+                let ratio = contrast_ratio(backing.stroke.color, focus.stroke.color);
+                assert!(ratio >= 3.0, "{theme_name} index={index}: focus on backing contrast is only {ratio:.2}:1");
+            }
+            assert_eq!(seen, [0, 1, 2], "{theme_name}: Tab must reach all three controls");
+            for (material, look) in [
+                ("LiquidSolid", controls_look(&harness, Style::LiquidGlass, dark, false, false)),
+                ("Classic glass", controls_look(&harness, Style::Classic, dark, true, false)),
+                ("Classic opaque", controls_look(&harness, Style::Classic, dark, false, false)),
+                ("high contrast", controls_look(&harness, Style::LiquidGlass, true, true, true)),
+            ] {
+                let pass = controls_pass(&ctx, &look, state, Vec::new(), time);
+                time += 0.01;
+                assert!(
+                    pass.focused.iter().any(|focused| *focused),
+                    "{theme_name} {material}: the control should still have keyboard focus"
+                );
+                assert_eq!(
+                    pass.shapes.iter().filter(|shape| is_focus_backing(shape)).count(),
+                    0,
+                    "{theme_name} {material}: focus backing must be LiquidGlass only"
+                );
+                assert!(
+                    !pass.shapes.iter().any(|shape| arc_stroke(shape).is_some()),
+                    "{theme_name} {material}: arcs must be LiquidGlass only"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settled_window_controls_do_not_request_a_repaint() {
+        let harness = Harness::new(Density::Comfortable);
+        for dark in [true, false] {
+            let look = controls_look(&harness, Style::LiquidGlass, dark, true, false);
+            for (name, state, keyboard_focus) in [
+                ("normal", WindowControlsState { focused: true, zoom_hovered: true, ..Default::default() }, false),
+                ("keyboard focus", WindowControlsState { focused: true, ..Default::default() }, true),
+            ] {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let mut time = 0.01;
+                if keyboard_focus {
+                    let _ = controls_pass(&ctx, &look, state, tab_key(), time);
+                    time += 0.01;
+                }
+                let mut last = None;
+                for _ in 0..4 {
+                    last = Some(controls_pass(&ctx, &look, state, Vec::new(), time));
+                    time += 0.01;
+                }
+                let pass = last.unwrap_or_else(|| panic!("dark={dark} {name}: no settled pass ran"));
+                assert_eq!(
+                    pass.repaint_delay,
+                    std::time::Duration::MAX,
+                    "dark={dark} {name}: settled frame requested a repaint"
+                );
+            }
+        }
     }
 }

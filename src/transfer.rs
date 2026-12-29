@@ -33,7 +33,9 @@ pub const EXPORT_PREFIX: &str = "glass-mixer-settings";
 pub const BACKUP_PREFIX: &str = "glass-mixer-before-import";
 
 pub fn export(settings: &Settings, app_version: &str) -> String {
-    let mut value = serde_json::to_value(settings).expect("settings are serializable");
+    let mut settings = settings.clone();
+    settings.strip_extra_appearance();
+    let mut value = serde_json::to_value(&settings).expect("settings are serializable");
     if let Value::Object(map) = &mut value {
         for field in MACHINE_FIELDS {
             map.remove(field);
@@ -55,6 +57,22 @@ pub struct Import {
     pub notes: Vec<String>,
 }
 
+/// Reads nothing but the style and the refraction setting, because serde refuses a field it knows when it appears twice.
+/// The settings file refuses a repeated one the same way. Other repeated keys keep their last value.
+#[derive(serde::Deserialize)]
+struct StyleOnce {
+    #[serde(default, rename = "style")]
+    _style: serde::de::IgnoredAny,
+    #[serde(default, rename = "beta_refraction")]
+    _beta_refraction: serde::de::IgnoredAny,
+}
+
+#[derive(serde::Deserialize)]
+struct ExportedStyleOnce {
+    #[serde(rename = "settings")]
+    _settings: StyleOnce,
+}
+
 /// Checks and reads an export, or a plain settings file. The error says why a
 /// file was refused.
 pub fn import(bytes: &[u8]) -> Result<Import, String> {
@@ -66,6 +84,7 @@ pub fn import(bytes: &[u8]) -> Result<Import, String> {
     let Value::Object(mut root) = document else {
         return Err("This isn't a Glass Mixer export.".into());
     };
+    let exported = root.contains_key("glass_mixer_export");
     let settings_value = match root.get("glass_mixer_export") {
         Some(format) => {
             let format = format.as_u64().ok_or("The export's format number isn't valid.")?;
@@ -89,8 +108,14 @@ pub fn import(bytes: &[u8]) -> Result<Import, String> {
             "These settings are from a newer Glass Mixer (version {version}). Update Glass Mixer to import them."
         ));
     }
-    let mut settings: Settings =
-        serde_json::from_value(settings_value.clone()).map_err(|e| format!("The settings can't be read: {e}."))?;
+    let style_once = if exported {
+        serde_json::from_str::<ExportedStyleOnce>(&text).map(drop)
+    } else {
+        serde_json::from_str::<StyleOnce>(&text).map(drop)
+    };
+    let mut settings: Settings = style_once
+        .and_then(|()| serde_json::from_value(settings_value.clone()))
+        .map_err(|e| format!("The settings can't be read: {e}."))?;
     let dropped_extra = settings.limit_extra();
     let kept = serde_json::to_value(&settings).expect("settings are serializable");
     let mut notes = Vec::new();
@@ -197,7 +222,8 @@ pub fn summary(s: &Settings) -> Vec<String> {
             count_label(s.focus_rules.len(), "background-lowering rule", "background-lowering rules"),
         ),
         format!(
-            "Theme {theme}, typeface {typeface}, microphone ducking {}",
+            "{} style, theme {theme}, typeface {typeface}, microphone ducking {}",
+            s.style.label(),
             if s.mic_ducking.enabled { "on" } else { "off" }
         ),
     ]
@@ -297,7 +323,7 @@ mod tests {
         AppKey,
         preferences::{AppName, PinnedApp, PinnedDevice, VolumePreset},
     };
-    use crate::settings::{Accent, ThemeMode, Typeface, WindowGeometry};
+    use crate::settings::{Accent, Style, ThemeMode, Typeface, WindowGeometry};
 
     fn sample() -> Settings {
         let mut s = Settings {
@@ -476,6 +502,83 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("1 pinned app, 1 renamed app, 1 pinned output"), "{lines:?}");
         assert!(lines[1].starts_with("1 profile"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_import_keeps_the_refraction_opt_out_and_refuses_a_repeated_one() {
+        for raw in [
+            r#"{"version":4,"beta_refraction":true,"beta_refraction":false}"#,
+            r#"{"glass_mixer_export":1,"settings":{"version":4,"beta_refraction":false,"beta_refractio\u006e":true}}"#,
+        ] {
+            assert!(import(raw.as_bytes()).unwrap_err().contains("duplicate field"));
+        }
+        for value in [false, true] {
+            let s: Settings = serde_json::from_value(serde_json::json!({"beta_refraction":value})).unwrap();
+            let result = import(export(&s, "test").as_bytes()).unwrap();
+            assert_eq!(serde_json::to_value(result.settings).unwrap()["beta_refraction"], value);
+        }
+    }
+
+    #[test]
+    fn a_repeated_style_is_refused_instead_of_picking_one() {
+        for text in [
+            r#"{"version":4,"style":"liquid_glass","style":"classic"}"#,
+            r#"{"version":4,"style":"classic","theme":"dark","style":"classic"}"#,
+            r#"{"version":4,"style":null,"st\u0079le":"liquid_glass"}"#,
+            r#"{"glass_mixer_export":1,"settings":{"version":4,"style":"liquid_glass","style":"classic"}}"#,
+            r#"{"glass_mixer_export":1,"settings":{"version":4,"style":"liquid_glass"},"settings":{"version":4}}"#,
+        ] {
+            let error = import(text.as_bytes()).expect_err(text);
+            assert!(error.starts_with("The settings can't be read: duplicate field `"), "{error}");
+        }
+    }
+
+    #[test]
+    fn other_repeated_keys_still_import_with_their_last_value() {
+        for text in [
+            r#"{"version":4,"theme":"light","theme":"dark","style":"liquid_glass"}"#,
+            r#"{"version":4,"theme":"dark","style":"liquid_glass","later":1,"later":{"style":1,"style":2}}"#,
+            r#"{"version":4,"theme":"dark","style":"liquid_glass","settings":1,"settings":{"style":1,"style":2}}"#,
+            r#"{"glass_mixer_export":1,"style":1,"style":2,"settings":{"version":4,"theme":"dark","style":"liquid_glass"}}"#,
+        ] {
+            let settings = import(text.as_bytes()).expect(text).settings;
+            assert_eq!((settings.style, settings.theme), (Style::LiquidGlass, ThemeMode::Dark), "{text}");
+        }
+    }
+
+    #[test]
+    fn style_survives_export_and_import_both_ways_and_old_exports_default_to_classic() {
+        for style in [Style::Classic, Style::LiquidGlass] {
+            let mut settings = sample();
+            settings.style = style;
+            let text = export(&settings, "1.0");
+            let imported = import(text.as_bytes()).expect("own export is accepted");
+            assert!(imported.notes.is_empty(), "{:?}", imported.notes);
+            assert_eq!(imported.settings.style, style);
+        }
+        let old = br#"{"glass_mixer_export":1,"settings":{"version":4,"theme":"dark"}}"#;
+        let imported = import(old).expect("an older export is accepted");
+        assert_eq!(imported.settings.style, Style::Classic);
+        assert_eq!(imported.settings.theme, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn the_summary_names_the_style_and_theme() {
+        let classic = summary(&Settings { style: Style::Classic, theme: ThemeMode::Dark, ..Default::default() });
+        assert!(classic[2].starts_with("Classic style, theme Dark, typeface Polaris"), "{classic:?}");
+        let liquid = summary(&Settings { style: Style::LiquidGlass, theme: ThemeMode::Light, ..Default::default() });
+        assert!(liquid[2].starts_with("Melted Glass style, theme Light, typeface Polaris"), "{liquid:?}");
+    }
+
+    #[test]
+    fn a_stray_style_in_extra_is_not_written_twice_in_an_export() {
+        let mut settings = sample();
+        settings.style = Style::LiquidGlass;
+        settings.extra.insert("style".into(), serde_json::Value::String("classic".into()));
+        let text = export(&settings, "1.0");
+        assert_eq!(text.matches("\"style\"").count(), 1, "{text}");
+        assert!(text.contains(r#""style": "liquid_glass""#), "{text}");
+        assert!(!text.contains("classic"), "{text}");
     }
 
     #[test]

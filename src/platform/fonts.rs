@@ -1,7 +1,8 @@
 //! UI typefaces and the icon font.
 //!
-//! The default typeface is Salted Flutters Polaris (Regular and Semibold),
-//! embedded in the executable: nothing is installed and no file is read for it.
+//! The default typeface is Salted Flutters Polaris Semibold for all text, embedded
+//! in the executable: nothing is installed and no file is read for it. The weight is
+//! the drawn Semibold font; nothing here emboldens a lighter one.
 //! Google Sans stays behind it as the fallback for any glyph Polaris lacks, and is
 //! the whole typeface when the user chooses "Windows". Icons come from the system
 //! icon font (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10).
@@ -14,7 +15,6 @@ pub const SEMIBOLD: &str = "semibold";
 pub const ICONS: &str = "icons";
 
 /// Embedded unmodified; its license (`assets/fonts/LICENSE.txt`) ships with every package.
-static POLARIS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/SaltedFluttersPolaris-Regular.otf");
 pub(super) static POLARIS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/SaltedFluttersPolaris-Semibold.otf");
 static GOOGLE_SANS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/GoogleSans-Regular.ttf");
 static GOOGLE_SANS_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/GoogleSans-SemiBold.ttf");
@@ -59,23 +59,23 @@ pub(crate) fn definitions(face: Typeface, system: SystemFonts) -> (FontDefinitio
         key.to_owned()
     };
 
-    let mut regular: Vec<String> = Vec::new();
     let mut semibold: Vec<String> = Vec::new();
     if face == Typeface::Polaris {
-        regular.push(add(&mut defs, "polaris-regular", FontData::from_static(POLARIS_REGULAR)));
         semibold.push(add(&mut defs, "polaris-semibold", FontData::from_static(POLARIS_SEMIBOLD)));
     }
     // A missing glyph in a semibold run falls back to a semibold glyph first.
     if let Some(bytes) = system.semibold {
         semibold.push(add(&mut defs, "google-sans-sb", FontData::from_owned(bytes)));
     }
+    let mut regular: Vec<String> = Vec::new();
     if let Some(bytes) = system.regular {
         regular.push(add(&mut defs, "google-sans", FontData::from_owned(bytes)));
     }
+    regular.extend(defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
 
-    let builtin = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let proportional: Vec<String> = regular.into_iter().chain(builtin).collect();
-    let semibold_chain: Vec<String> = semibold.into_iter().chain(proportional.iter().cloned()).collect();
+    let semibold_chain: Vec<String> = semibold.into_iter().chain(regular.iter().cloned()).collect();
+    // Polaris sets every text in Semibold; the Windows typeface keeps its two weights.
+    let proportional = if face == Typeface::Polaris { semibold_chain.clone() } else { regular };
 
     let has_icons = system.icons.is_some();
     let mut icon_chain = Vec::new();
@@ -104,16 +104,40 @@ mod tests {
     }
 
     #[test]
-    fn polaris_leads_each_chain_with_google_sans_and_the_builtin_fonts_behind_it() {
+    fn polaris_semibold_leads_every_text_chain_with_google_sans_and_the_builtin_fonts_behind_it() {
         let (defs, has_icons) = definitions(Typeface::Polaris, fake_system());
         assert!(has_icons);
-        let regular = chain(&defs, FontFamily::Proportional);
-        assert_eq!(&regular[..2], ["polaris-regular", "google-sans"]);
-        assert!(regular.len() > 2, "egui's built-in fonts stay as the last fallback: {regular:?}");
-        let semibold = chain(&defs, FontFamily::Name(SEMIBOLD.into()));
-        assert_eq!(&semibold[..3], ["polaris-semibold", "google-sans-sb", "polaris-regular"]);
+        let text = chain(&defs, FontFamily::Proportional);
+        assert_eq!(&text[..3], ["polaris-semibold", "google-sans-sb", "google-sans"]);
+        assert!(text.len() > 3, "egui's built-in fonts stay as the last fallback: {text:?}");
+        assert_eq!(text, chain(&defs, FontFamily::Name(SEMIBOLD.into())), "body copy and emphasis share one weight");
         let icons = chain(&defs, FontFamily::Name(ICONS.into()));
-        assert_eq!(&icons[..2], ["icons", "polaris-regular"], "icons first, text fallbacks behind");
+        assert_eq!(&icons[..2], ["icons", "polaris-semibold"], "icons first, text fallbacks behind");
+    }
+
+    /// One table of an OpenType file.
+    fn table<'a>(font: &'a [u8], tag: &[u8; 4]) -> &'a [u8] {
+        let long = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap()) as usize;
+        let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+        let record = (0..count).map(|i| 12 + 16 * i).find(|&at| &font[at..at + 4] == tag).expect("the table exists");
+        &font[long(record + 8)..][..long(record + 12)]
+    }
+
+    #[test]
+    fn the_default_typeface_is_a_drawn_semibold_and_not_a_synthetic_one() {
+        let os2 = table(POLARIS_SEMIBOLD, b"OS/2");
+        assert_eq!(u16::from_be_bytes([os2[4], os2[5]]), 600, "usWeightClass");
+        let name = table(POLARIS_SEMIBOLD, b"name");
+        let short = |at: usize| usize::from(u16::from_be_bytes([name[at], name[at + 1]]));
+        let windows_name = |id: usize| {
+            let at = (0..short(2)).map(|i| 6 + 12 * i).find(|&at| short(at) == 3 && short(at + 6) == id)?;
+            let raw = &name[short(4) + short(at + 10)..][..short(at + 8)];
+            Some(
+                String::from_utf16(&raw.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(windows_name(4).as_deref(), Some("Salted Flutters Polaris Semibold"));
     }
 
     #[test]
@@ -128,7 +152,7 @@ mod tests {
     fn missing_system_fonts_fall_back_to_the_builtin_ones_and_report_no_icons() {
         let (defs, has_icons) = definitions(Typeface::Polaris, SystemFonts::default());
         assert!(!has_icons);
-        assert_eq!(&chain(&defs, FontFamily::Proportional)[..1], ["polaris-regular"]);
+        assert_eq!(&chain(&defs, FontFamily::Proportional)[..1], ["polaris-semibold"]);
         let (defs, _) = definitions(Typeface::System, SystemFonts::default());
         let builtin = FontDefinitions::default().families[&FontFamily::Proportional].clone();
         assert_eq!(defs.families[&FontFamily::Proportional], builtin, "nothing but egui's fonts remains");
@@ -137,14 +161,12 @@ mod tests {
     #[test]
     fn the_embedded_fonts_are_opentype_files_that_keep_the_required_notice() {
         let notice = "Salted Flutters Polaris - Created by ppoolar";
-        for (name, bytes) in [("Regular", POLARIS_REGULAR), ("Semibold", POLARIS_SEMIBOLD)] {
-            assert_eq!(&bytes[..4], b"OTTO", "{name} is not a CFF OpenType file");
-            let found = |needle: Vec<u8>| bytes.windows(needle.len()).any(|w| w == needle.as_slice());
-            assert!(
-                found(notice.as_bytes().to_vec()) || found(notice.encode_utf16().flat_map(u16::to_be_bytes).collect()),
-                "{name} lost the metadata line its license requires"
-            );
-        }
+        assert_eq!(&POLARIS_SEMIBOLD[..4], b"OTTO", "not a CFF OpenType file");
+        let found = |needle: Vec<u8>| POLARIS_SEMIBOLD.windows(needle.len()).any(|w| w == needle.as_slice());
+        assert!(
+            found(notice.as_bytes().to_vec()) || found(notice.encode_utf16().flat_map(u16::to_be_bytes).collect()),
+            "the font lost the metadata line its license requires"
+        );
         for (name, bytes) in
             [("GoogleSans-Regular", GOOGLE_SANS_REGULAR), ("GoogleSans-SemiBold", GOOGLE_SANS_SEMIBOLD)]
         {

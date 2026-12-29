@@ -10,7 +10,7 @@ use crate::settings::{Backdrop, ThemeMode};
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
     DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWCP_ROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::Controls::MARGINS;
 
@@ -49,6 +49,29 @@ fn set_attr<T>(hwnd: Hwnd, attr: DWMWINDOWATTRIBUTE, value: &T) -> windows::core
     unsafe { DwmSetWindowAttribute(hwnd.get(), attr, value as *const T as *const _, std::mem::size_of::<T>() as u32) }
 }
 
+fn system_type(kind: Option<Backdrop>) -> DWM_SYSTEMBACKDROP_TYPE {
+    match kind {
+        Some(Backdrop::Acrylic) => DWMSBT_TRANSIENTWINDOW,
+        Some(Backdrop::Mica) => DWMSBT_MAINWINDOW,
+        None => DWMSBT_NONE,
+    }
+}
+
+/// Check only the type of the application's own surface. No frame or image is read.
+/// Some windows report a different backdrop after the initial hidden-to-visible transition.
+pub(crate) fn changed_on_show(hwnd: Hwnd, applied: Applied) -> bool {
+    let mut observed = DWM_SYSTEMBACKDROP_TYPE::default();
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd.get(),
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_mut(&mut observed).cast(),
+            std::mem::size_of_val(&observed) as u32,
+        )
+    };
+    result.is_ok() && observed != system_type(applied.kind)
+}
+
 /// Applies (or removes) the backdrop and sets the title bar to light/dark.
 /// `requested` is `None` when glass should be off.
 pub fn apply(hwnd: Hwnd, support: Support, requested: Option<Backdrop>, dark: bool) -> Applied {
@@ -77,14 +100,7 @@ pub fn apply(hwnd: Hwnd, support: Support, requested: Option<Backdrop>, dark: bo
     }
 
     let ok = match support {
-        Support::Full => {
-            let value: DWM_SYSTEMBACKDROP_TYPE = match kind {
-                Some(Backdrop::Acrylic) => DWMSBT_TRANSIENTWINDOW,
-                Some(Backdrop::Mica) => DWMSBT_MAINWINDOW,
-                None => DWMSBT_NONE,
-            };
-            set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &value)
-        }
+        Support::Full => set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &system_type(kind)),
         Support::MicaOnly => {
             let on: i32 = kind.is_some().into();
             set_attr(hwnd, DWMWA_MICA_EFFECT, &on)

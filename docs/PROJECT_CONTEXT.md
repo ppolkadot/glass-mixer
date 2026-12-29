@@ -394,7 +394,8 @@ Dependencies, as locked in `Cargo.lock`:
   per-monitor DPI (`GetDpiForMonitor` / `GetDpiForWindow`), rendered with a
   process-private Polaris Semibold font and mnemonics derived from `&` in
   item labels.
-- **Accents:** Violet (default), Blue, Teal, Green, Amber, Coral and Pink.
+- **Accents:** Violet (default), Blue, Teal, Green, Amber, Coral, Pink, Black,
+  White, Graphite, Sand, Sky, Lime and Orange.
   Each has a dark-theme and a light-theme value; the light values are
   darker to keep contrast.
 - **Density:** Comfortable (52 pt rows, 28 pt icons) or Compact (40 pt
@@ -405,9 +406,9 @@ Dependencies, as locked in `Cargo.lock`:
   - Light glass: rgba 250,250,253,110.
   - Opaque fallbacks for both.
   - A separate black/white/yellow high-contrast palette.
-- **Fonts:** Salted Flutters Polaris (Regular, Semibold, and Bold) embedded in
-  the executable (`platform/fonts.rs`) with Segoe UI fallback per weight, or the
-  Windows typeface setting (Segoe UI only). `ui/typography.rs` maps semantic
+- **Fonts:** Salted Flutters Polaris Semibold for all text, embedded in the
+  executable (`platform/fonts.rs`) with Google Sans behind it, or the Windows
+  typeface setting (Google Sans only). `ui/typography.rs` maps semantic
   roles (`Role`) to point sizes and weights and applies Polaris `trak`
   letter-spacing via `LayoutJob` (disabled for the Windows typeface). Icons
   use Segoe Fluent Icons, or Segoe MDL2 Assets on Windows 10; without an icon
@@ -480,9 +481,11 @@ when the file is saved:
 {
   "version": 4,
   "theme": "system | light | dark",
+  "style": "classic | liquid_glass",
+  "beta_refraction": true,
   "glass": true,
   "backdrop": "acrylic | mica",
-  "accent": "violet | blue | teal | green | amber | coral | pink",
+  "accent": "violet | blue | teal | green | amber | coral | pink | black | white | graphite | sand | sky | lime | orange",
   "density": "comfortable | compact",
   "start_minimized": false,
   "close_to_tray": true,
@@ -579,10 +582,12 @@ Windows change ─► callback ─► Msg::*Changed ─► engine re-reads ─�
 | `src/platform/foreground.rs` | ~158 | Out-of-context `EVENT_SYSTEM_FOREGROUND` hook thread for focus rules |
 | `src/platform/startup.rs` | ~101 | Run key state, enable/disable, path repair |
 | `src/platform/sysprefs.rs` | ~64 | Dark mode, transparency, animations, high contrast, build number |
-| `src/platform/fonts.rs` | ~198 | Embedded Salted Flutters Polaris (Regular, Semibold, Bold), Segoe UI fallback, icon-font family |
+| `src/platform/fonts.rs` | ~198 | Embedded Salted Flutters Polaris Semibold, Google Sans fallback, icon-font family |
 | `src/platform/single_instance.rs` | ~50 | Mutex guard; isolated debug-profile identity |
 | `src/platform/mod.rs` | ~57 | Registry read helpers |
 | `src/ui/theme.rs` | ~303 | `Palette`, accents, `Metrics`, `motion` tokens & `duration()`, `apply()` |
+| `src/ui/clear_controls.rs`, `src/ui/clear_controls/` | ~1890, tests ~2490 | Refractive controls: recorded control frames, lens and list rendering, slider and switch lens, texture cache and budget |
+| `src/app/preview.rs` | ~114 | Sample data and pointer replay for `--optics-preview` |
 | `src/ui/typography.rs` | ~181 | 9 semantic typography `Role`s, weight selection, Polaris `trak` tracking via `LayoutJob` |
 | `src/ui/widgets.rs` | ~916 | Glyphs, `Slider`, semantic buttons, `toggle_row`, `segmented`, `disclosure`, `combo_icon`, `search_field`, `check_row`, `card`, dynamic `percent_width`, `2.5 pt` focus ring |
 | `src/ui/toasts.rs` | ~219 | `Toast`, `ToastExpiry`, `push_toast`, `draw_toasts` (visibility-frozen expiry, fade-in, cap at 3) |
@@ -705,11 +710,10 @@ error.
     frozen while the window is hidden and starts (or resumes) when it is
     shown, so a warning queued during a hidden idle is still displayed in
     full, without a hidden timer or repaint loop.
-23. **Embedded Polaris weights (Regular, Semibold, Bold) and role-based
-    typography with `trak` tracking.** `ui/typography.rs` maps semantic UI
-    roles to weight and point size and applies Polaris letter-spacing via
-    `LayoutJob` when Polaris is active (leaving Windows/Segoe UI unspaced).
-24. **Custom title bar with window controls drawn in egui (unreleased).**
+23. **Embedded Polaris Semibold and role-based typography with `trak`
+    tracking.** `ui/typography.rs` maps semantic UI roles to point size and applies Polaris letter-spacing via
+    `LayoutJob` when Polaris is active (leaving the Windows option, Google Sans, unspaced).
+24. **Custom title bar with window controls drawn in egui (since 0.8.0).**
     `platform/caption.rs` subclasses the window: it drops `WS_DLGFRAME` (and
     keeps it off through `WM_STYLECHANGING`, because winit rebuilds styles) so
     DWM draws no caption buttons over the extended glass frame, extends the
@@ -721,6 +725,11 @@ error.
     subclass toggles maximize itself. The thick frame, system menu and
     min/max styles stay for resize borders, shadow, rounded corners, Snap and
     the taskbar. `DWMWA_BORDER_COLOR` is unchanged.
+25. **Refraction only bends what the app itself draws (since 0.9.0).** The pass in
+    `ui/clear_controls.rs` reads recorded shapes, never the framebuffer or the
+    desktop, so it needs no capture permission and cannot leak what is behind the
+    window. It runs on the CPU within a fixed texture budget and leaves the standard
+    control in place wherever it cannot run.
 
 ---
 

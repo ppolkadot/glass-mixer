@@ -150,7 +150,6 @@ pub struct IconService {
 
 impl IconService {
     /// A service with no worker behind it, for UI tests: requests are remembered, never resolved.
-    #[cfg(test)]
     pub(crate) fn detached() -> Self {
         Self {
             tx: None,

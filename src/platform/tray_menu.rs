@@ -256,7 +256,7 @@ impl State {
         let p = self.palette.get();
         let bg = if selected { if p.high_contrast { p.accent } else { p.surface_hover } } else { p.surface_strong };
         let fg = if disabled {
-            p.text_muted
+            p.text_disabled
         } else if selected && p.high_contrast {
             p.on_accent
         } else {

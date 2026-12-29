@@ -314,13 +314,11 @@ impl AudioHandle {
     }
 
     /// A handle with no engine behind it, for UI tests: commands are accepted and dropped.
-    #[cfg(test)]
     pub(crate) fn detached() -> Self {
         Self::detached_recording().0
     }
 
     /// A headless UI test can observe commands without a Windows audio engine.
-    #[cfg(test)]
     pub(crate) fn detached_recording() -> (Self, Receiver<Msg>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let shared = Arc::new(Shared {
@@ -331,6 +329,14 @@ impl AudioHandle {
             meters_wanted: AtomicBool::new(false),
         });
         (Self { tx, shared, thread: Arc::new(Mutex::new(None)) }, rx)
+    }
+
+    /// A read-only snapshot. The command receiver is dropped and no OS worker exists.
+    pub(crate) fn preview(snapshot: AudioSnapshot, meters: Meters) -> Self {
+        let audio = Self::detached();
+        audio.shared.publish(snapshot);
+        audio.shared.publish_meters(Arc::new(meters));
+        audio
     }
 
     pub fn send(&self, cmd: Command) {
@@ -393,6 +399,15 @@ fn run_guarded(shared: &Shared, f: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_drops_even_side_effecting_commands_without_starting_a_worker() {
+        let snapshot = AudioSnapshot { status: ServiceStatus::Ok, ..Default::default() };
+        let audio = AudioHandle::preview(snapshot.clone(), Meters::default());
+        assert!(audio.thread.lock().is_none());
+        assert!(audio.tx.send(Msg::Cmd(Command::ResetAllAppDevices)).is_err());
+        assert_eq!(*audio.snapshot(), snapshot);
+    }
 
     #[test]
     fn engine_panic_publishes_unavailable_and_error_notice() {

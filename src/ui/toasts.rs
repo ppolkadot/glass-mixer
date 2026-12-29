@@ -61,7 +61,7 @@ pub fn push_toast(toasts: &mut Vec<Toast>, level: NoticeLevel, text: String) {
 
 fn notice_accent(level: NoticeLevel, p: theme::Palette) -> Color32 {
     match level {
-        NoticeLevel::Info => p.accent,
+        NoticeLevel::Info => p.accent_ink,
         NoticeLevel::Warning => p.warning,
         NoticeLevel::Error => p.danger,
     }

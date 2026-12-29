@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use glass_mixer::app::{MixerApp, StartOptions};
+use glass_mixer::app::{MixerApp, Profile, Simulate, StartOptions};
 use glass_mixer::icon_art::render_app_icon;
 use glass_mixer::platform::{exit_request, single_instance, startup, window};
 use glass_mixer::settings::{
@@ -10,6 +10,12 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    // Dispatch before logging, --exit, the single-instance mutex, profile I/O and startup repair.
+    if preview_requested(&args) {
+        let Ok(start) = preview_options(&args) else { return ExitCode::FAILURE };
+        let _ = simplelog::WriteLogger::init(simplelog::LevelFilter::Info, Default::default(), std::io::stderr());
+        return run_window(&args, start, None);
+    }
     if args.iter().any(|arg| arg == "--dev-profile-check") {
         return if cfg!(debug_assertions) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
@@ -51,10 +57,68 @@ fn main() -> ExitCode {
     let restored_position = geometry.and_then(|g| on_screen(g, settings.window_position_physical));
     let geometry = geometry.filter(|_| restored_position.is_some());
 
+    let start = StartOptions {
+        profile: Profile::Live(store),
+        settings,
+        load_error,
+        hidden,
+        restored_position,
+        force_opaque: false,
+    };
+    run_window(&args, start, geometry)
+}
+
+fn preview_requested(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| {
+        let arg = a.to_ascii_lowercase();
+        arg.starts_with("--optics-") || arg.starts_with("--preview")
+    })
+}
+
+fn preview_options(args: &[String]) -> Result<StartOptions, ()> {
+    use glass_mixer::settings::{Settings, Style, ThemeMode};
+    let (mut replay, mut simulate) = (false, Simulate::default());
+    let (mut style, mut scale, mut pattern, mut theme) = (None, None, false, ThemeMode::Dark);
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--optics-preview" | "--optics-preview=classic" if style.is_none() => style = Some(Style::Classic),
+            "--optics-preview=melted" if style.is_none() => style = Some(Style::LiquidGlass),
+            "--preview-pattern" => pattern = true,
+            "--preview-replay" => replay = true,
+            "--preview-light" => theme = ThemeMode::Light,
+            "--preview-high-contrast" => simulate.high_contrast = true,
+            "--preview-no-animations" => simulate.no_animations = true,
+            "--preview-no-transparency" => simulate.no_transparency = true,
+            "--preview-no-backdrop" => simulate.no_backdrop = true,
+            "--renderer=wgpu" => {}
+            _ if arg.starts_with("--preview-scale=") && scale.is_none() => {
+                scale = Some(match arg.strip_prefix("--preview-scale=") {
+                    Some("100") => 1.0,
+                    Some("125") => 1.25,
+                    Some("150") => 1.5,
+                    Some("200") => 2.0,
+                    _ => return Err(()),
+                });
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(StartOptions {
+        profile: Profile::Preview { pattern, scale, replay, simulate },
+        settings: Settings { style: style.ok_or(())?, theme, ..Default::default() },
+        load_error: None,
+        hidden: false,
+        restored_position: None,
+        force_opaque: false,
+    })
+}
+
+fn run_window(args: &[String], start: StartOptions, geometry: Option<WindowGeometry>) -> ExitCode {
+    let preview = matches!(start.profile, Profile::Preview { .. });
     let icon = egui::IconData { rgba: render_app_icon(64, false), width: 64, height: 64 };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(window::WINDOW_TITLE)
-        .with_app_id("GlassMixer")
+        .with_title(if preview { "Glass Mixer - Optics Preview" } else { window::WINDOW_TITLE })
+        .with_app_id(if preview { "GlassMixerOpticsPreview" } else { "GlassMixer" })
         .with_icon(Arc::new(icon))
         .with_min_inner_size([MIN_WIDTH, MIN_HEIGHT])
         // Always created visible: eframe shows the window after its first frame anyway.
@@ -64,9 +128,8 @@ fn main() -> ExitCode {
         Some(g) => viewport.with_inner_size([g.width, g.height]),
         None => viewport.with_inner_size([DEFAULT_WIDTH, DEFAULT_HEIGHT]),
     };
-    let start = StartOptions { store, settings, load_error, hidden, restored_position, force_opaque: false };
     let dev_renderer = std::env::var("GLASS_MIXER_DEV_RENDERER").ok();
-    let result = if wants_wgpu_fallback(&args, dev_profile_active(), dev_renderer.as_deref()) {
+    let result = if wants_wgpu_fallback(args, !preview && dev_profile_active(), dev_renderer.as_deref()) {
         run_with_renderer(eframe::Renderer::Wgpu, viewport, start)
     } else {
         run_with_renderer(eframe::Renderer::Glow, viewport.clone(), start.clone()).or_else(|gl_error| {
@@ -81,7 +144,9 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             log::error!("failed to start the user interface: {e}");
-            show_error(&format!("Glass Mixer couldn't start its window with either renderer.\n\n{e}"));
+            if !preview {
+                show_error(&format!("Glass Mixer couldn't start its window with either renderer.\n\n{e}"));
+            }
             ExitCode::FAILURE
         }
     }
@@ -97,7 +162,7 @@ fn should_repair_startup_path(debug_build: bool, dev_profile: bool) -> bool {
 }
 
 fn should_activate_existing(args: &[String], dev_profile: bool) -> bool {
-    !dev_profile && !args.iter().skip(1).any(|a| a == startup::MINIMIZED_ARG)
+    !dev_profile && !preview_requested(args) && !args.iter().skip(1).any(|a| a == startup::MINIMIZED_ARG)
 }
 
 fn wants_wgpu_fallback(args: &[String], dev_profile: bool, dev_renderer: Option<&str>) -> bool {
@@ -364,6 +429,54 @@ mod tests {
         assert!(wants_wgpu_fallback(&args(&["glass-mixer.exe", "--renderer=wgpu"]), false, None));
         assert!(wants_wgpu_fallback(&args(&["glass-mixer.exe", "--RENDERER=WGPU"]), false, None));
         assert!(!wants_wgpu_fallback(&args(&["glass-mixer.exe", "--renderer=glow"]), false, None));
+    }
+
+    #[test]
+    fn preview_is_explicit_isolated_and_rejects_mixed_lifecycle_arguments() {
+        use glass_mixer::settings::Style;
+        let args =
+            |flags: &[&str]| std::iter::once("app").chain(flags.iter().copied()).map(str::to_owned).collect::<Vec<_>>();
+        for (flag, style) in [("--optics-preview", Style::Classic), ("--optics-preview=melted", Style::LiquidGlass)] {
+            let argv = args(&[flag, "--preview-scale=125", "--preview-pattern"]);
+            assert!(preview_requested(&argv));
+            let start = preview_options(&argv).unwrap();
+            assert!(matches!(start.profile, Profile::Preview { pattern: true, scale: Some(1.25), replay: false, .. }));
+            assert_eq!(start.settings.style, style);
+            assert!(start.settings.glass && !start.hidden);
+            for extra in [exit_request::EXIT_ARG, "--minimized", "--optics-preview", "--preview-scale=0", "--bad"] {
+                assert!(preview_options(&args(&[flag, extra])).is_err());
+            }
+        }
+        for flag in ["--preview-pattern", "--optics-preview=typo", "--OPTICS-PREVIEW"] {
+            let argv = args(&[flag]);
+            assert!(preview_requested(&argv) && preview_options(&argv).is_err());
+        }
+        assert!(!preview_requested(&args(&["--renderer=wgpu", "--minimized"])));
+    }
+
+    #[test]
+    fn preview_simulates_one_windows_preference_per_flag() {
+        use glass_mixer::app::Simulate;
+        let none = Simulate::default();
+        for (flag, expected) in [
+            ("--preview-light", none),
+            ("--preview-high-contrast", Simulate { high_contrast: true, ..none }),
+            ("--preview-no-animations", Simulate { no_animations: true, ..none }),
+            ("--preview-no-transparency", Simulate { no_transparency: true, ..none }),
+            ("--preview-no-backdrop", Simulate { no_backdrop: true, ..none }),
+        ] {
+            let args = ["app", "--optics-preview", flag].map(str::to_owned);
+            let start = preview_options(&args).unwrap();
+            assert!(matches!(start.profile, Profile::Preview { simulate, .. } if simulate == expected), "{flag}");
+        }
+    }
+
+    #[test]
+    fn preview_never_activates_an_existing_mixer() {
+        for flag in ["--optics-preview", "--optics-preview=melted", "--optics-preview=bad", "--preview-pattern"] {
+            let args = vec!["glass-mixer.exe".to_owned(), flag.to_owned()];
+            assert!(!should_activate_existing(&args, false), "{flag}");
+        }
     }
 
     #[test]

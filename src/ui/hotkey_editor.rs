@@ -1,6 +1,7 @@
 //! Global shortcut editor UI.
 
 use super::Look;
+use super::clear_controls as controls;
 use super::typography::{self, Role};
 use super::widgets;
 use crate::platform::{
@@ -132,7 +133,7 @@ impl HotkeyEditor {
                 let is_active = status.active.iter().any(|b| in_slot(b) && b.chord == current);
                 let mut consumed_primary_failure = false;
                 let (state, state_color) = if is_active {
-                    ("Active".to_owned(), look.p.accent)
+                    ("Active".to_owned(), look.p.accent_text)
                 } else if let Some(failure) =
                     status.failed.iter().find(|f| same_slot(&f.slot(), slot) && f.chord == current)
                 {
@@ -176,7 +177,7 @@ impl HotkeyEditor {
                 }
                 field.labelled_by(label.id).on_hover_text(format!("Type or press keys for {title}"));
                 // Short visible text keeps the row narrow; the accessible name names the action.
-                let bind = widgets::scroll_on_focus(ui.button("Bind"));
+                let bind = widgets::scroll_on_focus(controls::button(ui, "Bind"));
                 widgets::set_name(ui, &bind, &format!("Bind {title}"));
                 if bind.clicked() {
                     let mut proposed = bindings.clone();
@@ -195,8 +196,9 @@ impl HotkeyEditor {
                         Some(failure) => self.error = Some(failure.message()),
                     }
                 }
-                let clear =
-                    ui.add_enabled_ui(current != "Off", |ui| widgets::scroll_on_focus(ui.button("Clear"))).inner;
+                let clear = ui
+                    .add_enabled_ui(current != "Off", |ui| widgets::scroll_on_focus(controls::button(ui, "Clear")))
+                    .inner;
                 widgets::set_name(ui, &clear, &format!("Clear {title}"));
                 if clear.clicked() {
                     bindings.retain(|b| !in_slot(b));
@@ -245,7 +247,9 @@ impl HotkeyEditor {
                 .wrap(),
             );
             let retry = ui
-                .add_enabled_ui(!status.pending, |ui| widgets::scroll_on_focus(ui.button("Retry failed shortcuts")))
+                .add_enabled_ui(!status.pending, |ui| {
+                    widgets::scroll_on_focus(controls::button(ui, "Retry failed shortcuts"))
+                })
                 .inner;
             if retry.on_hover_text("Try to register every shortcut that is not active").clicked() {
                 *retry_clicked = true;
