@@ -21,18 +21,18 @@ audio, one monitor at 100 % scaling.
 | Version | Status | Notes |
 | --- | --- | --- |
 | Windows 11 build 26200 | **Physical** | Every gate: unit tests, real-device tests, lifecycle on both renderers, installer smoke test. |
-| Windows 11 build 26300 | **Physical** (0.9.0) | Preview of the release executable, lifecycle on both renderers, installer smoke test. No real-device tests. |
+| Windows 11 build 26300 | **Physical** (0.9.0) | Preview of release builds, lifecycle on both renderers, installer smoke test. No real-device tests. |
 | Other Windows 11 builds | **Not tested** | Needs a machine on, for example, 22H2 (Acrylic and Mica differ by build: README, "Requirements and compatibility"). |
 | Windows 10 (the installer's minimum is build 17763) | **Not tested** | Needs a Windows 10 machine. The per-app device interface has a separate ID before Windows 10 21H2; that variant has never run. |
 | Windows Server 2022 and the latest Server image (hosted CI) | **Automated** | Build, format, lint, unit tests. `ci.yml` runs both; Server images have no audio devices or interactive desktop. On the latest image, `release.yml` also builds the packages and runs the setup upgrade test (see Packaging; not yet run). |
 
 ## 0.9.0 candidate
 
-**Automated / simulated:** 461 Windows tests passed; 17 were ignored. High contrast,
+**Automated / simulated:** 462 Windows tests passed; 17 were ignored. High contrast,
 transparency off, reduced motion and a missing system backdrop were simulated in the
 preview, not switched in Windows.
 
-**Physical, preview mode:** the release executable drew both styles and themes on
+**Physical, preview mode:** release builds of this version drew both styles and themes on
 Windows 11 build 26300 at 100 to 200 % app zoom, on one monitor at 100 % Windows
 scaling. `lifecycle.ps1` (both renderers) and `installer-smoke.ps1` passed with the debug
 build in an isolated profile.
@@ -125,9 +125,10 @@ Do not use a workstation with an active Glass Mixer install.
 | Scenario | Status | Notes |
 | --- | --- | --- |
 | Portable ZIP contents, version, 64-bit, embedded font, byte-exact licenses | **Automated** (`scripts/verify-package.ps1`) | Also run by `package.ps1` and `release.yml`. |
-| Launching the portable ZIP's executable | **Not tested** | A second copy would defer to the already-running real one. |
+| Portable ZIP's executable in preview mode | **Physical** (0.9.0) | Opened with `--optics-preview`, without audio, tray or settings. |
+| Portable ZIP's executable in normal use | **Not tested** | A second copy would defer to the already-running real one. |
 | Installer: fresh install, upgrade over a running copy, uninstall of a running copy | **Physical** (`scripts/installer-smoke.ps1`) | A test variant with its own identity and the debug build; see TESTING.md for results. For 0.9.0 the release executable was also installed, upgraded, downgraded and removed under a test identity, without being started. |
-| Upgrade from the previous published version, rollback and uninstall, with the exact setups | **Not yet run** (`scripts/upgrade-test.ps1`) | `release.yml` runs it on a hosted Windows Server runner before it creates a draft. The app is not opened. It uninstalls with launch at login on; with it off, the installer (0.8.0 too) leaves the value holding the Task Manager choice, which starts nothing by itself. |
+| Upgrade from the previous published version, rollback and uninstall, with the exact setups | **Not yet run** (`scripts/upgrade-test.ps1`) | `release.yml` runs it on a hosted Windows Server runner before it creates a draft. The app is not opened. It uninstalls with launch at login on; with it off, the installer (0.8.0 too) leaves the value holding the Task Manager choice. It starts nothing; a later install that turns launch at login on still respects it. |
 | Upgrade from older published versions | **Not tested** | Settings from 0.4 are loaded by unit tests. |
 | Code signing | **Not tested** | No certificate is available; unsigned builds are reported as unsigned. |
 

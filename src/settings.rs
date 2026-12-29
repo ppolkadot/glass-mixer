@@ -1488,6 +1488,24 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Style and refraction are known here, so they take no room from the unknown settings.
+    #[test]
+    fn unknown_settings_are_kept_up_to_64_kib_and_appearance_survives_beyond() {
+        let dir = temp_dir("extra-limit");
+        let store = SettingsStore::new(&dir);
+        for over in [0, 1] {
+            let future = "x".repeat(64 * 1024 - r#"{"future":""}"#.len() + over);
+            let raw =
+                serde_json::json!({"version": 4, "style": "liquid_glass", "beta_refraction": false, "future": future});
+            fs::write(store.path(), raw.to_string()).unwrap();
+            store.save(&store.load().into_settings()).unwrap();
+            let back = store.load().into_settings();
+            assert_eq!((back.style, back.beta_refraction), (Style::LiquidGlass, false));
+            assert_eq!(back.extra.contains_key("future"), over == 0, "{over} over the limit");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_stray_style_in_extra_is_not_written_twice_on_save() {
         let dir = temp_dir("extra-style");

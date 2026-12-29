@@ -54,12 +54,18 @@ short transitions. An idle window stays idle.
 
 ### Contrast
 
-Text keeps at least 4.5:1, and Black and White accent fills at least 3:1, over
-every grey that Windows 11 Acrylic produced behind the window in our measurements
-(0 to 146 in the dark theme, 137 to 255 in the light one). Tests cover resting,
-hovered, selected and held controls, a pill in motion, and rails under a level
-meter. These are model values for neutral backdrops on one machine, not a
-guarantee for every desktop.
+Tests compute contrast over every grey that Windows 11 Acrylic produced behind the
+window in our measurements: 0 to 146 in the dark theme, 137 to 255 in the light one.
+
+- **Text** keeps at least 4.5:1 in the tested states: resting, hovered, selected and
+  held controls, and a pill sliding to another option.
+- **Black and White accents** keep at least 3:1 with their fill or their outline. The
+  fill alone can be much weaker: in captured frames White reached only 1.07:1 on light
+  glass and Black 1.57:1 over a dark window, where the outline marks the control.
+- **Rails** keep at least 3:1 under a level meter.
+
+Disabled controls are fainter and have no such floor. These are model values for
+neutral backdrops on one machine, not a guarantee for every desktop.
 
 ## Preview without audio or settings
 

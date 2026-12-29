@@ -90,11 +90,13 @@ function Stop-SmokeProcesses {
         ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 }
 
+# Both calls below put back the caller's values; assigning $null removes a variable that was not set.
 function Start-SmokeApp {
+    $previous = $env:GLASS_MIXER_DEV_PROFILE, $env:GLASS_MIXER_DEV_EXIT_AFTER_MS
     $env:GLASS_MIXER_DEV_PROFILE = $profileDir
     $env:GLASS_MIXER_DEV_EXIT_AFTER_MS = '900000'
     try { Start-Process -FilePath (Join-Path $installDir 'glass-mixer.exe') -ArgumentList '--minimized' -PassThru }
-    finally { Remove-Item Env:GLASS_MIXER_DEV_PROFILE, Env:GLASS_MIXER_DEV_EXIT_AFTER_MS -ErrorAction SilentlyContinue }
+    finally { $env:GLASS_MIXER_DEV_PROFILE, $env:GLASS_MIXER_DEV_EXIT_AFTER_MS = $previous }
 }
 
 function Wait-Until([scriptblock]$condition, [int]$milliseconds = 15000) {
@@ -108,9 +110,10 @@ function Read-AppLog { $log = Join-Path $profileDir 'logs\glass-mixer.log'; if (
 # Setup and the uninstaller run the installed debug build with --exit. With the profile set, that call logs there too,
 # not in the log folder of the real installation.
 function Start-Isolated([string]$file, [string[]]$arguments) {
+    $previous = $env:GLASS_MIXER_DEV_PROFILE
     $env:GLASS_MIXER_DEV_PROFILE = $profileDir
     try { Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru }
-    finally { Remove-Item Env:GLASS_MIXER_DEV_PROFILE -ErrorAction SilentlyContinue }
+    finally { $env:GLASS_MIXER_DEV_PROFILE = $previous }
 }
 
 function Install-Variant([string]$setup, [string]$logName) {
