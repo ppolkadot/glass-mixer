@@ -1,7 +1,7 @@
 name: Release
 
-# Manual runs build unsigned rehearsal artifacts only. A verified version-tag push
-# may create a draft; publishing the draft is always a separate human action.
+# Manual runs build unsigned rehearsal artifacts and test upgrading with them. A verified
+# version-tag push may create a draft; publishing it is always a separate human action.
 on:
   push:
     tags: ['v*']
@@ -157,8 +157,38 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  publish:
+  # Installs the published setup, this exact candidate over it, back and forward again,
+  # then uninstalls, all under the real identity. The runner is discarded afterwards.
+  upgrade-test:
     needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: glass-mixer-${{ needs.build.outputs.version }}-${{ needs.build.outputs.attempt }}
+          path: candidate
+      - name: Upgrade, roll back, upgrade and uninstall the exact setups
+        shell: pwsh
+        env:
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: |
+          ./scripts/upgrade-test.ps1 -Candidate candidate -ManifestSha256 $env:MANIFEST_SHA256 -Evidence upgrade-evidence
+          if ($LASTEXITCODE -ne 0) { throw 'The upgrade test failed.' }
+      - name: Keep the results and setup logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-test-${{ needs.build.outputs.version }}-${{ github.run_attempt }}
+          path: upgrade-evidence
+          retention-days: 30
+
+  publish:
+    needs: [build, upgrade-test]
     if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: windows-latest
     timeout-minutes: 15

@@ -8,6 +8,7 @@
     - assets\app.manifest (assemblyIdentity, four-part)
     - the defaults in installer\glass-mixer.iss (AppVersion and AppVersionNumeric)
     - a "## <version> (" heading in CHANGELOG.md, with no "## Unreleased" section left
+    - the previous version in CHANGELOG.md, which scripts\upgrade-test.ps1 must upgrade from
     - docs\releases\<version>.md, when not -AllowUnreleased
     - optionally a release tag (-Tag v0.5.0)
     - optionally a built executable's file and product version (-Exe path)
@@ -65,6 +66,13 @@ $changelog = Read-Repo 'CHANGELOG.md'
 if ($changelog -notmatch ('(?m)^## ' + [regex]::Escape($version) + ' \(')) {
     $problems.Add("CHANGELOG.md has no '## $version (date)' heading.")
 }
+# A stale pin would let the release workflow pass without testing the upgrade people will do.
+$previous = [regex]::Matches($changelog, '(?m)^## (\d\S*) \(') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -ne $version } | Select-Object -First 1
+$upgradeTest = Read-Repo 'scripts\upgrade-test.ps1'
+if ($upgradeTest -notmatch ("(?m)^\s*Version\s*=\s*'" + [regex]::Escape($previous) + "'") -or
+    -not $upgradeTest.Contains("/v$previous/glass-mixer-$previous-setup.exe'")) {
+    $problems.Add("scripts\upgrade-test.ps1 does not upgrade from $previous, the previous version in CHANGELOG.md.")
+}
 if (-not $AllowUnreleased) {
     if ($changelog -match '(?m)^## Unreleased') {
         $problems.Add("CHANGELOG.md still has an 'Unreleased' section; move it under '## $version'.")
@@ -94,7 +102,7 @@ if ($problems.Count -gt 0) {
     $problems | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
 }
-$checked = 'Cargo.lock, app.manifest, installer, CHANGELOG'
+$checked = 'Cargo.lock, app.manifest, installer, CHANGELOG, upgrade test'
 if (-not $AllowUnreleased) { $checked += ', release record' }
 if ($Tag) { $checked += ', tag' }
 if ($Exe) { $checked += ', executable' }

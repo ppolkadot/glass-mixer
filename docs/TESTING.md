@@ -34,6 +34,12 @@ release script under a separate identity also installed the release executable f
 over the published 0.8.0 executable, back to 0.8.0 and forward again, and removed it.
 The launch-at-login choice and settings survived each step.
 
+**Exact setups.** The release workflow installs the published 0.8.0 setup and the setup it
+has just built over each other, under the real identity, on a hosted Windows Server runner
+(`scripts/upgrade-test.ps1`). It had not run when this was written; its result is in the
+workflow run. Before that, a copy of the script adapted to a separate identity passed
+locally on setups built from the 0.8.0 and 0.9.0 release executables.
+
 **Not tested for 0.9.0.** The published installer over a real installation, Windows 10,
 Windows scaling above 100 %, several monitors, Narrator, tray and global shortcuts by
 hand, and listening tests with physical audio devices.

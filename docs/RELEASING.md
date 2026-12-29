@@ -14,6 +14,7 @@ what is checked by hand, and what code signing needs.
 | Package verification (exact contents, version, 64-bit, the embedded font notice, byte-exact licenses, signature state, checksums) | `scripts/verify-package.ps1`, run by `package.ps1` and `release.yml` |
 | Release notes from the changelog | `scripts/release-notes.ps1` |
 | Locked checks, dependency audit, minimum Rust check, unsigned packages, and a verified **draft** | `release.yml`, on a matching version tag pushed from main |
+| Published setup, exact candidate setup, rollback, upgrade and uninstall under the real identity, before any draft | `scripts/upgrade-test.ps1`, run by `release.yml` on a disposable hosted runner |
 | Installer install, upgrade-over-a-running-copy and uninstall, with the real installation proven untouched | `scripts/installer-smoke.ps1` (by hand: it needs a desktop session) |
 
 Nothing is published automatically: `release.yml` leaves a draft for you to review.
@@ -24,7 +25,9 @@ Nothing is published automatically: `release.yml` leaves a draft for you to revi
    - `version` in `Cargo.toml`, then `cargo check` to update `Cargo.lock`;
    - `assets/app.manifest`, the `assemblyIdentity` version (four parts, for example `0.5.0.0`);
    - `installer/glass-mixer.iss`, the `AppVersion` and `AppVersionNumeric` defaults;
-   - `CHANGELOG.md`: a `## <version> (<date>)` heading, with nothing left under `## Unreleased`.
+   - `CHANGELOG.md`: a `## <version> (<date>)` heading, with nothing left under `## Unreleased`;
+   - `scripts/upgrade-test.ps1`, the previous published version with the two hashes from
+     its `build-manifest.json`.
 
    `scripts\check-version.ps1` tells you if any of them disagree.
 2. **Run the checks.** `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
@@ -40,12 +43,14 @@ Nothing is published automatically: `release.yml` leaves a draft for you to revi
    verification). The checksums of the published files are the ones from the release.
 5. **Tag and push:** `git tag v<version>` then `git push origin v<version>`. `release.yml`
    checks that the tag matches the version and points to a commit on main. It builds unsigned, verifies
-   the packages and their manifest, checks the remote tag again, and creates a **draft** release.
+   the packages and their manifest, runs the upgrade test on those exact files, checks the
+   remote tag again, and creates a **draft** release.
 6. **Review the draft**, compare its checksums with `SHA256SUMS.txt`, and publish it from
    the GitHub Releases page.
 
 Run the Release workflow by hand from an updated ref to rehearse. Manual runs accept
-an Unreleased section and upload unsigned artifacts and a SHA-256 build manifest.
+an Unreleased section, upload unsigned artifacts and a SHA-256 build manifest, and run
+the upgrade test on them.
 They cannot create a draft, including when run against an updated tag. An older
 tag still runs the workflow it contains: rehearse from a branch with this fix, not
 an old tag. Keep repository-level certificates and passwords unconfigured.
@@ -54,6 +59,10 @@ The manifest identifies the checked-out commit, run, attempt, version, and hashe
 of the executable, installer, ZIP and checksum file. Before publishing a draft,
 verify its downloads against the manifest and confirm the tag still identifies the
 same commit. Hosted Windows packaging is not a substitute for attended validation.
+
+The upgrade test keeps its results and setup logs as the `upgrade-test-<version>-<attempt>`
+artifact. It runs on Windows Server without audio devices and never opens the app, so it
+says nothing about Windows 10 or 11, upgrading a running copy, or audio.
 
 ## Code signing
 
