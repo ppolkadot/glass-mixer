@@ -1,5 +1,43 @@
 # Testing
 
+## 0.9.0 candidate
+
+Machine: Windows 11 build 26300, one monitor at 100 % Windows scaling. The preview
+runs used the release executable that the packages were built from.
+
+**Automated.** Version consistency, `cargo fmt --check`, locked Clippy with warnings as
+errors and the locked test suite passed: 461 tests passed, 17 hardware or desktop tests
+were ignored. The code also checks on Rust 1.95. `cargo audit` found no vulnerability;
+its three warnings concern unmaintained crates that only Linux builds compile.
+
+**Settings.** The settings code of 0.8.0 and 0.9.0 read and wrote the same synthetic
+files. A 0.8.0 file kept every preference and gained refraction, without a warning. A
+0.9.0 file with refraction off went through 0.8.0 and back unchanged. Each new accent
+became Violet in 0.8.0, which kept a byte-exact copy of the file.
+
+**Interface, preview mode.** `--optics-preview` was captured in both styles and themes
+at 100 % app zoom, dark in both styles at 125, 150 and 200 %, and Melted Glass in light
+at 200 %. The captures cover hovered, held and released buttons, segments, switches and
+sliders, the dock, both device lists and Settings. Keys and UI Automation moved the
+focus, changed a volume, opened and closed a list and toggled a switch. Lowest text
+contrast in the captured frames over black, grey and white windows: 4.58:1. A visible
+idle preview used no processor time over 4 seconds.
+
+**Fallbacks.** The solid look was captured with simulated high contrast, transparency
+off and no system backdrop, and with the wgpu renderer. Reduced motion was simulated
+too. The Windows preferences themselves were not changed.
+
+**Lifecycle and setup.** `lifecycle.ps1` passed on both renderers and
+`installer-smoke.ps1` passed its 32 checks, both with the debug build in an isolated
+profile. Device and app volumes were the same before and after. A setup built from the
+release script under a separate identity also installed the release executable fresh,
+over the published 0.8.0 executable, back to 0.8.0 and forward again, and removed it.
+The launch-at-login choice and settings survived each step.
+
+**Not tested for 0.9.0.** The published installer over a real installation, Windows 10,
+Windows scaling above 100 %, several monitors, Narrator, tray and global shortcuts by
+hand, and listening tests with physical audio devices.
+
 ## 0.8.0 candidate
 
 On Windows, version consistency, rustfmt, locked Clippy and the locked test suite passed.

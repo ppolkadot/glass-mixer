@@ -17,8 +17,13 @@ microphones, and sending an app to a different output.
 - **Portable (.zip):** Extract the ZIP and open **glass-mixer.exe**. Settings still live in your Windows user folder.
 
 Both downloads are unsigned, so Windows SmartScreen may warn on first run.
-Check the download against the release's **SHA256SUMS.txt** file. The
-[signing policy](https://github.com/ppolkadot/glass-mixer/blob/main/CODE_SIGNING_POLICY.md) explains the current signing status.
+The [signing policy](https://github.com/ppolkadot/glass-mixer/blob/main/CODE_SIGNING_POLICY.md) explains the current signing status.
+Check a download before you run it. In PowerShell, compare this value with the
+matching line in the release's **SHA256SUMS.txt** file:
+
+```powershell
+(Get-FileHash .\glass-mixer-0.9.0-setup.exe -Algorithm SHA256).Hash.ToLower()
+```
 
 1. Open Glass Mixer from the system tray. If you don't see it, check the tray overflow.
 2. Play audio in the app you want to control. In **Mixer**, use its slider or mute button.
@@ -39,6 +44,8 @@ Closing the window normally leaves Glass Mixer in the tray. To quit, choose
   want to restore it.
 - **Make room for one app.** Solo, lower an app in the background, or duck it
   when you speak. Ducking reads the mic level; it doesn't record audio.
+- **Pick a look.** Choose the Classic or Melted Glass style, a light or dark theme,
+  and one of 14 accents under **Settings → Appearance**.
 - **Use the keyboard.** Tab through controls. In a device picker, use the arrow
   keys to move, Enter to select, and Escape to close. Sliders respond to the arrow
   keys and the wheel. Global shortcuts are optional and unassigned by default.
@@ -53,12 +60,17 @@ Windows 11 can use Acrylic or Mica; Windows 10 uses a solid background.
 **Settings → Glass effect** explains when glass isn't available. Glass Mixer
 follows Windows high-contrast, transparency, and animation preferences.
 
+**Refractive controls (beta)** bend what the app draws under a control while you
+hold it. They are on by default wherever glass is active, and never capture your
+desktop. If you prefer standard controls, turn them off in **Settings → Appearance**.
+See [Styles and refractive controls](https://github.com/ppolkadot/glass-mixer/blob/main/docs/REFRACTIVE_CONTROLS.md).
+
 Windows doesn't expose every sound as a separate app session. Per-app routing
 and default-device switching also depend on Windows interfaces that aren't
 available everywhere. If an app doesn't move to a new output, restart its
 playback. See the [validation matrix](https://github.com/ppolkadot/glass-mixer/blob/main/docs/VALIDATION_MATRIX.md) for which
 tests have been recorded. Physical audio devices and Narrator were not
-manually tested for 0.8.0.
+manually tested for 0.9.0.
 
 ## Get help
 

@@ -43,6 +43,12 @@ $text = @(
     "- ``glass-mixer-$Version-SHA256SUMS.txt``: SHA-256 checksums of both.",
     '',
     $signing,
+    '',
+    'To check a download, run this in PowerShell and compare the value with the matching line in the checksum file:',
+    '',
+    '```powershell',
+    "(Get-FileHash .\glass-mixer-$Version-setup.exe -Algorithm SHA256).Hash.ToLower()",
+    '```',
     ''
 ) -join "`n"
 [IO.File]::WriteAllText($OutFile, $text, (New-Object System.Text.UTF8Encoding($false)))

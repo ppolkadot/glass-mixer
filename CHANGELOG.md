@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.9.0 (2026-12-28)
+
+Existing settings are kept. Refractive controls start switched on where Windows glass
+is active; turn them off in **Settings → Appearance** to keep the standard controls.
+
+### Added
+
+- **Style** in Appearance: Classic, the default, or Melted Glass. Both use the same
+  window transparency, theme and accent.
+- **Refractive controls (beta)**, for both styles while the Glass effect is active.
+  Buttons, pickers, segments, switches, sliders and the dock rise into a lens while the
+  pointer holds them and bend what Glass Mixer draws below. The desktop is never
+  captured. High contrast, turned-off transparency, Windows 10 and the software
+  fallback keep the standard controls.
+- Seven more accents: Black, White, Graphite, Sand, Sky, Lime and Orange.
+
+### Changed
+
+- With refractive controls on, open lists are translucent and blur the mixer behind them.
+- Tabs and segments share one quiet backing with a single neutral pill. Switches are a
+  flat track with a round thumb.
+- Polaris Semibold is now used for all text. The Windows typeface option is unchanged.
+- Text on glass keeps more contrast over bright and dark windows.
+- The close, minimize and zoom buttons react to the pointer with a small animation that
+  follows the Windows animation setting.
+
+### Fixed
+
+- Glass is applied again when Windows reports a different backdrop as the window first
+  appears.
+- Activating the window no longer leaves a line from the Windows frame along its top edge.
+
+### Going back to 0.8.0
+
+0.8.0 can read 0.9.0 settings and keeps the new style and refraction choices for a later
+upgrade. It does not know the seven new accents: it saves a copy of the file and
+continues with Violet.
+
 ## 0.8.0 (2026-12-22)
 
 ### Changed
