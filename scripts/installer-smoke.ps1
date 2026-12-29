@@ -105,9 +105,17 @@ function Wait-Until([scriptblock]$condition, [int]$milliseconds = 15000) {
 
 function Read-AppLog { $log = Join-Path $profileDir 'logs\glass-mixer.log'; if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Raw } else { '' } }
 
+# Setup and the uninstaller run the installed debug build with --exit. With the profile set, that call logs there too,
+# not in the log folder of the real installation.
+function Start-Isolated([string]$file, [string[]]$arguments) {
+    $env:GLASS_MIXER_DEV_PROFILE = $profileDir
+    try { Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru }
+    finally { Remove-Item Env:GLASS_MIXER_DEV_PROFILE -ErrorAction SilentlyContinue }
+}
+
 function Install-Variant([string]$setup, [string]$logName) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$installDir`"", '/TASKS="autostart"', "/LOG=`"$work\$logName`"")
-    Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+    Start-Isolated $setup $arguments
 }
 
 try {
@@ -191,7 +199,7 @@ try {
     $app = Start-SmokeApp
     [void](Wait-Until { (Read-AppLog) -match 'audio engine initialized' })
     $timer.Restart()
-    $uninstall = Start-Process -FilePath (Join-Path $installDir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$work\uninstall.log`"" -Wait -PassThru
+    $uninstall = Start-Isolated (Join-Path $installDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$work\uninstall.log`"")
     $timer.Stop()
     Check 'the uninstaller exits with 0' ($uninstall.ExitCode -eq 0) ("exit {0}, {1:N1} s" -f $uninstall.ExitCode, $timer.Elapsed.TotalSeconds)
     $app.Refresh()
