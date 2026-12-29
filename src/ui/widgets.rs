@@ -1260,7 +1260,8 @@ fn segment_plates(
         if lift > 0.0 && near < 1.0 {
             let finish = Finish { fill: hover_fill, edge: p.border };
             plate(ui, r.id, painter, r.rect, radius, finish, lift, alpha * (1.0 - near));
-        } else if i != selected && r.hovered() {
+        } else if i != selected && near == 0.0 && r.hovered() {
+            // Under the leaving pill the two fills would add up and wash out its label.
             painter.rect_filled(r.rect, radius, hover_fill.gamma_multiply(alpha));
         }
     }
@@ -1740,7 +1741,8 @@ mod tests {
     fn scrim_keeps_its_rounded_top_inside_a_scroll_area() {
         let harness = Harness::new(Density::Compact);
         let look =
-            Look { p: theme::styled_palette(Style::LiquidGlass, true, true, Accent::Violet, false), ..harness.look };
+            Look { p: theme::styled_palette(Style::LiquidGlass, true, false, Accent::Violet, false), ..harness.look };
+        assert_ne!(look.p.scrim, Color32::TRANSPARENT, "only a solid window has a backing");
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 200.0))),
             ..Default::default()
@@ -1811,9 +1813,10 @@ mod tests {
     fn labels_stay_readable_while_the_pill_slides_past_them() {
         let options = [(0usize, Symbol::Gear, "Alpha"), (1, Symbol::Gear, "Beta"), (2, Symbol::Gear, "Gamma")];
         let segments = options.map(|(value, _, label)| (value, label));
-        for (style, dark, is_dock) in [Style::Classic, Style::LiquidGlass]
+        for (style, dark, is_dock, keyboard) in [Style::Classic, Style::LiquidGlass]
             .into_iter()
             .flat_map(|s| [(s, true, false), (s, true, true), (s, false, false), (s, false, true)])
+            .flat_map(|(s, dark, dock)| [(s, dark, dock, false), (s, dark, dock, true)])
         {
             let mut harness = Harness::new(Density::Comfortable);
             harness.look.p = theme::styled_palette(style, dark, true, Accent::Violet, false);
@@ -1821,9 +1824,17 @@ mod tests {
             let p = look.p;
             theme::apply(&harness.ctx, &p, &look.m, true);
             let ground = Color32::from_gray(if dark { 146 } else { 137 }).blend(p.base);
-            let ground = if is_dock { ground.blend(p.dock) } else { ground.blend(p.card) };
+            let ground = if is_dock { ground } else { ground.blend(p.card) };
             let mut value = 0;
-            let at = pos2(280.0, 16.0);
+            // With the keyboard, the pointer stays on the option that the pill leaves.
+            let at = pos2(if keyboard { 55.0 } else { 280.0 }, 16.0);
+            let key = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
             let (mut worst, mut covered) = (f32::MAX, 0);
             for step in 0..60 {
                 let event = |pressed| egui::Event::PointerButton {
@@ -1837,8 +1848,10 @@ mod tests {
                     time: Some(step as f64 / 60.0),
                     events: match step {
                         1 => vec![egui::Event::PointerMoved(at)],
-                        30 => vec![event(true)],
-                        31 => vec![event(false)],
+                        2..=4 if keyboard => vec![key(egui::Key::Tab)],
+                        31 if keyboard => vec![key(egui::Key::Space)],
+                        30 if !keyboard => vec![event(true)],
+                        31 if !keyboard => vec![event(false)],
                         _ => vec![],
                     },
                     ..Default::default()
@@ -1857,16 +1870,22 @@ mod tests {
                     egui::epaint::Shape::Rect(r) if r.fill == p.selection => Some(r.rect),
                     _ => None,
                 });
-                for shape in shapes {
+                for (i, shape) in shapes.iter().enumerate() {
                     let egui::epaint::Shape::Text(text) = shape else { continue };
-                    if step >= 30 && pill.is_some_and(|r| r.intersects(text.visual_bounding_rect())) {
+                    let under = pill.map(|r| r.intersect(text.visual_bounding_rect())).filter(|r| r.is_positive());
+                    if let Some(under) = under.filter(|_| step >= 30) {
+                        // Everything painted there before the label, from the group to the pill.
+                        let layers = shapes[..i].iter().fold(ground, |below, s| match s {
+                            egui::epaint::Shape::Rect(r) if r.rect.contains(under.center()) => below.blend(r.fill),
+                            _ => below,
+                        });
                         let ink = text.galley.job.sections[0].format.color;
                         covered += 1;
-                        worst = worst.min(contrast_ratio(ink, ground.blend(p.selection)));
+                        worst = worst.min(contrast_ratio(ink, layers));
                     }
                 }
             }
-            let label = format!("{style:?} dark={dark} dock={is_dock}");
+            let label = format!("{style:?} dark={dark} dock={is_dock} keyboard={keyboard}");
             assert!(covered > 30, "{label}: the pill met {covered} labels");
             assert!(worst >= 4.5, "{label}: a label on the moving pill has {worst:.2}");
         }
